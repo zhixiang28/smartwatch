@@ -64,9 +64,7 @@ static volatile bool s_relay_drop;            /* this sentence is being re-spoke
 static volatile int s_relay_busy;
 static QueueHandle_t s_relayq;
 static volatile int s_user_zh = -1;           /* language of what the user last said: 1 Chinese, 0 other */
-static TaskHandle_t s_relay_task;
 static bool has_cjk(const char *t);
-static void relay_post(const char *t);
 static volatile bool s_auto;                  /* 小智: hands-free (server detects the end of a sentence) */
 static volatile bool s_paused;                /* hands-free paused by a tap (or after 2 min of silence) */
 static volatile bool s_relisten;              /* 小智 finished talking: listen again once the speaker is quiet */
@@ -148,7 +146,7 @@ static int ota_post(const char *url, const char *body, char *out, int outlen)
     esp_http_client_set_header(c, "Device-Id", mac);
     esp_http_client_set_header(c, "Client-Id", g_set.xz_uuid);
     esp_http_client_set_header(c, "User-Agent", ua);
-    esp_http_client_set_header(c, "Accept-Language", IS_CUBOT && g_set.cb_lang != 2 ? "en-US" : "zh-CN");
+    esp_http_client_set_header(c, "Accept-Language", "zh-CN");
     esp_http_client_set_header(c, "Content-Type", "application/json");
     int st = -1, len = 0;
     esp_err_t e = ESP_FAIL;
@@ -188,7 +186,7 @@ static int check_server(void)
              "\"partition_table\":[],\"ota\":{\"label\":\"factory\"},"
              "\"board\":{\"type\":\"waveshare-esp32-s3-touch-amoled-2.06\",\"name\":\"FishWatch\",\"mac\":\"%s\"},"
              "\"protocol\":{\"features\":{\"mcp\":true,\"aec\":false}}}",
-             IS_CUBOT && g_set.cb_lang != 2 ? "en-US" : "zh-CN", mac, g_set.xz_uuid, app->version, app->date, app->time, app->idf_ver, mac);
+             "zh-CN", mac, g_set.xz_uuid, app->version, app->date, app->time, app->idf_ver, mac);
     int st = ota_post(ota_url(), body, resp, 4096);
     int ret = -1;
     if (st != 200) {
@@ -281,11 +279,7 @@ static void on_json(const char *data, size_t len)
         }
         else if (state && !strcmp(state, "sentence_start")) {
             const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(j, "text"));
-            if (t && IS_CUBOT && s_mode == 0) {
-                int want_zh = g_set.cb_lang == 2 ? 1 : g_set.cb_lang == 1 ? 0 : (s_user_zh >= 0 ? s_user_zh : 0);
-                if ((has_cjk(t) ? 1 : 0) != want_zh) { s_relay_drop = true; relay_post(t); }
-                else { s_relay_drop = false; set_txt(s_bot, sizeof(s_bot), t); }
-            } else if (t) set_txt(s_bot, sizeof(s_bot), t);
+            if (t) set_txt(s_bot, sizeof(s_bot), t);   /* the agent's own language and voice (no re-speaking: it lagged) */
         } else if (state && !strcmp(state, "stop")) {
             if ((s_st == XZ_SPEAK || s_st == XZ_THINK) && !s_relay_busy) s_st = XZ_READY;
             s_relay_drop = false;
@@ -824,62 +818,6 @@ void xz_say(const char *text)
     xTaskNotifyGive(s_say_task);
 }
 
-static void relay_task(void *arg)
-{
-    char *q = heap_caps_malloc(1200, MALLOC_CAP_SPIRAM), *url = heap_caps_malloc(1400, MALLOC_CAP_SPIRAM);
-    char tr[480];
-    for (;;) {
-        char *t = NULL;
-        if (xQueueReceive(s_relayq, &t, portMAX_DELAY) != pdTRUE || !t) continue;
-        s_relay_busy = 1;
-        int want_zh = g_set.cb_lang == 2 ? 1 : g_set.cb_lang == 1 ? 0 : (s_user_zh >= 0 ? s_user_zh : 0);
-        const char *tl = want_zh ? "zh-CN" : "en";
-        uint8_t *buf = heap_caps_malloc(96 * 1024, MALLOC_CAP_SPIRAM);
-        tr[0] = 0;
-        if (q && url && buf && s_want && s_play) {
-            urlenc(t, q, 1200);
-            snprintf(url, 1400, "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=%s&dt=t&q=%s", tl, q);
-            int n = http_get(url, buf, 96 * 1024);
-            cJSON *j = n > 0 ? cJSON_Parse((char *)buf) : NULL;
-            cJSON *segs = j ? cJSON_GetArrayItem(j, 0) : NULL, *seg;
-            cJSON_ArrayForEach(seg, segs) {
-                const char *part = cJSON_GetStringValue(cJSON_GetObjectItem(seg, 0));
-                if (part && strlen(tr) + strlen(part) < sizeof(tr) - 1) strcat(tr, part);
-            }
-            cJSON_Delete(j);
-        }
-        if (!tr[0]) snprintf(tr, sizeof(tr), "%s", t);   /* translation failed: show the original */
-        set_txt(s_bot, sizeof(s_bot), tr);
-        if (q && url && buf && s_want && s_play) {
-            char say[190];
-            int k = snprintf(say, sizeof(say), "%s", tr);
-            if (k >= (int)sizeof(say)) {                 /* don't cut inside a UTF-8 character */
-                int e = sizeof(say) - 1;
-                while (e > 0 && ((unsigned char)say[e] & 0xC0) == 0x80) e--;
-                say[e] = 0;
-            }
-            urlenc(say, q, 1200);
-            snprintf(url, 1400, "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=%s&q=%s", tl, q);
-            int n = http_get(url, buf, 96 * 1024);
-            if (n > 0 && s_want && s_play) { s_st = XZ_SPEAK; play_mp3(buf, n); }
-        }
-        free(buf);
-        free(t);
-        if (!uxQueueMessagesWaiting(s_relayq)) { s_relay_busy = 0; if (s_st == XZ_SPEAK) s_st = XZ_READY; }
-    }
-}
-static void relay_post(const char *t)
-{
-    if (!s_relayq) s_relayq = xQueueCreate(12, sizeof(char *));
-    if (!s_relayq) return;
-    if (!s_relay_task && xTaskCreateWithCaps(relay_task, "xz_relay", 12288, NULL, 4, &s_relay_task, MALLOC_CAP_SPIRAM) != pdPASS) { s_relay_task = NULL; return; }
-    char *c = heap_caps_malloc(strlen(t) + 1, MALLOC_CAP_SPIRAM);
-    if (!c) return;
-    strcpy(c, t);
-    s_relay_busy = 1;
-    if (xQueueSend(s_relayq, &c, 0) != pdTRUE) free(c);
-}
-
 static void xl_task(void *arg)
 {
     char *q = heap_caps_malloc(1024, MALLOC_CAP_SPIRAM), *url = heap_caps_malloc(1400, MALLOC_CAP_SPIRAM);
@@ -971,8 +909,8 @@ static void mcp_task(void *arg)
                 size_t n = strlen(MCP_TOOLS) + strlen(cubot_tools_json()) + 600;
                 char *t = heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
                 if (t) {
-                    snprintf(t, n, "{\"tools\":[{\"name\":\"self.cubot.reply_language\",\"description\":\"%s\","
-                             "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},%s%s", LANG[L], cubot_tools_json(), MCP_TOOLS + 10);
+                    (void)LANG; (void)L;
+                    snprintf(t, n, "{\"tools\":[%s%s", cubot_tools_json(), MCP_TOOLS + 10);
                     mcp_send(id, "result", t);
                     free(t);
                 } else mcp_send(id, "result", MCP_TOOLS);
@@ -987,7 +925,7 @@ static void mcp_task(void *arg)
                 const char *l = cJSON_GetStringValue(cJSON_GetObjectItem(args, "light"));
                 cJSON *on = cJSON_GetObjectItem(args, "on");
                 int which = l && !strcmp(l, "ceiling") ? 1 : l && !strcmp(l, "wall") ? 2 : 0;
-                bool en = IS_CUBOT && g_set.cb_lang != 2;
+                bool en = false;
                 set_txt(s_bot, sizeof(s_bot), cJSON_IsTrue(on) ? (en ? "Turning the light on…" : "开灯中…") : (en ? "Turning the light off…" : "关灯中…"));
                 rc = office_light(which, cJSON_IsTrue(on) ? 1 : 0, text, sizeof(text));
             } else if (name && !strcmp(name, "self.office_light.get")) {

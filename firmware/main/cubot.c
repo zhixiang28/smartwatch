@@ -321,8 +321,7 @@ static void stop_alarm(bool snooze)
 static void hello(void)
 {
     char t[48];
-    if (g_set.cb_lang == 2) snprintf(t, sizeof(t), "你好，我是%s！", g_set.cb_name[0] ? g_set.cb_name : "Cubot");
-    else snprintf(t, sizeof(t), "Hi, I'm %s!", g_set.cb_name[0] ? g_set.cb_name : "Cubot");
+    snprintf(t, sizeof(t), "你好，我是%s！", g_set.cb_name[0] ? g_set.cb_name : "Cubot");
     say(t, 2500);
     react(1, 2, 1600);
     xz_say(t);                                           /* she says it out loud */
@@ -351,7 +350,7 @@ static void ai_stop(void)
 void cubot_ai_wake(void) { if (!s_ai) ai_start(true); else touch_alive(); }
 
 /* ---------------- settings sheet (BOOT button) ---------------- */
-static lv_obj_t *s_set_info, *s_set_wake, *s_set_snd, *s_set_lang;
+static lv_obj_t *s_set_info, *s_set_wake, *s_set_snd;
 static void set_paint(void)
 {
     if (!s_set) return;
@@ -365,17 +364,8 @@ static void set_paint(void)
     static const char *WK[] = {"Hey Cubot: screen on", "Hey Cubot: off", "Hey Cubot: always"};
     lv_label_set_text(lv_obj_get_child(s_set_wake, 0), WK[g_set.cb_nowake < 3 ? g_set.cb_nowake : 0]);
     lv_obj_set_style_bg_color(s_set_wake, lv_color_hex(g_set.cb_nowake == 1 ? C_CARD : 0x115E59), 0);
-    static const char *LN[] = {"Language: Auto (same as you)", "Language: English", "Language: 中文"};
-    lv_label_set_text(lv_obj_get_child(s_set_lang, 0), LN[g_set.cb_lang < 3 ? g_set.cb_lang : 0]);
     lv_label_set_text(lv_obj_get_child(s_set_snd, 0), g_set.mute ? "Sound: off" : "Sound: on");
     lv_obj_set_style_bg_color(s_set_snd, lv_color_hex(g_set.mute ? C_CARD : 0x115E59), 0);
-}
-static void set_lang_cb(lv_event_t *e)
-{
-    g_set.cb_lang = (g_set.cb_lang + 1) % 3;
-    store_save();
-    set_paint();
-    ui_toast(g_set.cb_lang == 2 ? "下次跟她说话时生效" : "Takes effect the next time you talk to her");
 }
 static void set_snd_cb(lv_event_t *e)
 {
@@ -424,9 +414,6 @@ static void set_open(void)
     lv_obj_set_width(s_set_info, 360);
     lv_label_set_long_mode(s_set_info, LV_LABEL_LONG_WRAP);
     lv_obj_align(s_set_info, LV_ALIGN_TOP_MID, 0, 40);
-    s_set_lang = ui_pill_btn(s_set, "", C_CARD, 0x46D6C6, 366, 52);
-    lv_obj_set_pos(s_set_lang, 22, 288);
-    lv_obj_add_event_cb(s_set_lang, set_lang_cb, LV_EVENT_CLICKED, NULL);
     s_set_snd = ui_pill_btn(s_set, "", C_CARD, C_TEXT, 170, 52);
     lv_obj_set_pos(s_set_snd, 22, 348);
     lv_obj_add_event_cb(s_set_snd, set_snd_cb, LV_EVENT_CLICKED, NULL);
