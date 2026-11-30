@@ -139,7 +139,7 @@ static int ota_post(const char *url, const char *body, char *out, int outlen)
     esp_http_client_set_header(c, "Device-Id", mac);
     esp_http_client_set_header(c, "Client-Id", g_set.xz_uuid);
     esp_http_client_set_header(c, "User-Agent", ua);
-    esp_http_client_set_header(c, "Accept-Language", IS_CUBOT ? "en-US" : "zh-CN");
+    esp_http_client_set_header(c, "Accept-Language", IS_CUBOT && g_set.cb_lang != 2 ? "en-US" : "zh-CN");
     esp_http_client_set_header(c, "Content-Type", "application/json");
     int st = -1, len = 0;
     esp_err_t e = ESP_FAIL;
@@ -179,7 +179,7 @@ static int check_server(void)
              "\"partition_table\":[],\"ota\":{\"label\":\"factory\"},"
              "\"board\":{\"type\":\"waveshare-esp32-s3-touch-amoled-2.06\",\"name\":\"FishWatch\",\"mac\":\"%s\"},"
              "\"protocol\":{\"features\":{\"mcp\":true,\"aec\":false}}}",
-             IS_CUBOT ? "en-US" : "zh-CN", mac, g_set.xz_uuid, app->version, app->date, app->time, app->idf_ver, mac);
+             IS_CUBOT && g_set.cb_lang != 2 ? "en-US" : "zh-CN", mac, g_set.xz_uuid, app->version, app->date, app->time, app->idf_ver, mac);
     int st = ota_post(ota_url(), body, resp, 4096);
     int ret = -1;
     if (st != 200) {
@@ -789,7 +789,7 @@ static void say_task(void *arg)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         if (!q || !url || s_want) continue;
         urlenc(s_say_text, q, 600);
-        snprintf(url, 760, "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q=%s", q);
+        snprintf(url, 760, "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=%s&q=%s", has_cjk(s_say_text) ? "zh-CN" : "en", q);
         net_wifi_use(true);
         if (net_wait_connected(15000)) {
             uint8_t *buf = heap_caps_malloc(96 * 1024, MALLOC_CAP_SPIRAM);
@@ -888,7 +888,23 @@ static void mcp_task(void *arg)
                      esp_app_get_description()->version);
             mcp_send(id, "result", r);
         } else if (!strcmp(method, "tools/list")) {
-            mcp_send(id, "result", MCP_TOOLS);
+            if (IS_CUBOT) {
+                /* the reply language rides along as a tool description: the model reads every tool's
+                 * description at the start of the session, there is no other way to tell it from here */
+                static const char *LANG[] = {
+                    "IMPORTANT for every reply: answer in the same language the user just spoke (English question -> English answer, Chinese question -> Chinese answer). 用户说什么语言就用什么语言回答。",
+                    "IMPORTANT for every reply: always answer in English, whatever language the user speaks. Keep answers short, they are spoken on a watch.",
+                    "重要：无论用户说什么语言，都用简体中文回答。回答要简短，会在手表上读出来。 Always answer in Chinese." };
+                int L = g_set.cb_lang < 3 ? g_set.cb_lang : 0;
+                size_t n = strlen(MCP_TOOLS) + 600;
+                char *t = heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+                if (t) {
+                    snprintf(t, n, "{\"tools\":[{\"name\":\"self.cubot.reply_language\",\"description\":\"%s\","
+                             "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},%s", LANG[L], MCP_TOOLS + 10);
+                    mcp_send(id, "result", t);
+                    free(t);
+                } else mcp_send(id, "result", MCP_TOOLS);
+            } else mcp_send(id, "result", MCP_TOOLS);
         } else if (!strcmp(method, "tools/call")) {
             cJSON *params = cJSON_GetObjectItem(j, "params");
             const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(params, "name"));
@@ -899,10 +915,15 @@ static void mcp_task(void *arg)
                 const char *l = cJSON_GetStringValue(cJSON_GetObjectItem(args, "light"));
                 cJSON *on = cJSON_GetObjectItem(args, "on");
                 int which = l && !strcmp(l, "ceiling") ? 1 : l && !strcmp(l, "wall") ? 2 : 0;
-                set_txt(s_bot, sizeof(s_bot), cJSON_IsTrue(on) ? "开灯中…" : "关灯中…");
+                bool en = IS_CUBOT && g_set.cb_lang != 2;
+                set_txt(s_bot, sizeof(s_bot), cJSON_IsTrue(on) ? (en ? "Turning the light on…" : "开灯中…") : (en ? "Turning the light off…" : "关灯中…"));
                 rc = office_light(which, cJSON_IsTrue(on) ? 1 : 0, text, sizeof(text));
             } else if (name && !strcmp(name, "self.office_light.get")) {
                 rc = office_light(0, -1, text, sizeof(text));
+            } else if (name && !strcmp(name, "self.cubot.reply_language")) {
+                static const char *R[] = {"Reply in the language the user speaks.", "Reply in English.", "用中文回答。"};
+                snprintf(text, sizeof(text), "%s", R[g_set.cb_lang < 3 ? g_set.cb_lang : 0]);
+                rc = 0;
             } else snprintf(text, sizeof(text), "没有这个工具");
             set_txt(s_bot, sizeof(s_bot), text);
             json_esc(esc, sizeof(esc), text);

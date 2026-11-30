@@ -76,6 +76,7 @@ typedef struct {
     uint16_t cb_sleep;      /* seconds awake before she naps, 0 = never */
     uint8_t cb_clock, cb_vib, cb_gx, cb_gy, cb_nowake;
     struct { uint8_t used, h, m, d, on; char label[41]; } cb_alarm[5];
+    uint8_t cb_lang;        /* language she replies in: 0 auto (same as you), 1 English, 2 中文 */
 } settings_t;
 
 typedef struct { bool ok; float temp, tmax, tmin; int code, hum; char upd[8]; } weather_t;

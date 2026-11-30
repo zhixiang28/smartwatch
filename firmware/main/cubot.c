@@ -138,6 +138,15 @@ static float s_cur[2][6] = {{32, 4, 2, 0, 0, 0}, {32, 4, 2, 0, 0, 0}};
 static int64_t s_last_frame, s_move_start, s_blink_start, s_next_blink, s_look_until, s_next_look;
 static int s_last_em = -1, s_last_mv = -1;
 static float s_look[2], s_gaze[2];
+/* wrist + finger (see read_motion / face_touch) */
+static float s_bx, s_by;                 /* baseline: how the wrist is held right now */
+static bool s_base_ok, s_base_ok_z;
+static int64_t s_away_since, s_walk_until, s_raise_cool;
+static float s_zmin;                     /* lowest z in the last second (wrist raise) */
+static int64_t s_zmin_at;
+static bool s_finger;                    /* a finger is dragging: eyes follow it */
+static float s_fx, s_fy;
+static float s_zup = 1;                  /* sign of z when the screen faces you: learnt from touches */
 
 static void draw_eye(const float *e, int side, float cx, float cy, float blink)
 {
@@ -207,7 +216,8 @@ static void draw_eyes(int64_t now)
         s_blink_start = now;
         s_next_blink = now + (frand() < 0.2f ? 220 : 2500 + (int64_t)(frand() * 3500));
     }
-    if (idle && em == 0 && !strcmp(s_dr, "UPRIGHT")) {
+    bool still = fabsf(s_x) < 0.15f && fabsf(s_y) < 0.15f && !s_finger;
+    if (idle && em == 0 && still && now > s_walk_until) {
         if (s_look_until && now > s_look_until) { s_look[0] = s_look[1] = 0; s_look_until = 0; s_next_look = now + 2000 + (int64_t)(frand() * 3000); }
         else if (!s_look_until && now > s_next_look) {
             s_look[0] = roundf(frand() * 18 - 9); s_look[1] = roundf(frand() * 8 - 4);
@@ -215,10 +225,14 @@ static void draw_eyes(int64_t now)
         }
     } else { s_look[0] = s_look[1] = 0; s_look_until = 0; }
 
-    bool follow = idle && strcmp(s_dr, "UPSIDE DOWN");
+    bool follow = idle || s_st == ST_PETTING;
     float sx = g_set.cb_gx == 0 ? -1 : 1, sy = g_set.cb_gy == 1 ? 1 : -1;
-    float tx = follow ? clampf(sx * s_x * 16, -12, 12) + s_look[0] : 0;
-    float ty = follow ? clampf(sy * s_y * 10, -7, 7) + s_look[1] : 0;
+    float tx, ty;
+    if (s_finger) { tx = s_fx; ty = s_fy; }               /* she watches your finger */
+    else {
+        tx = follow ? clampf(sx * s_x * 16, -12, 12) + s_look[0] : 0;
+        ty = follow ? clampf(sy * s_y * 10, -7, 7) + s_look[1] : 0;
+    }
     s_gaze[0] += (tx - s_gaze[0]) * k;
     s_gaze[1] += (ty - s_gaze[1]) * k;
 
@@ -306,7 +320,8 @@ static void stop_alarm(bool snooze)
 static void hello(void)
 {
     char t[48];
-    snprintf(t, sizeof(t), "Hi, I'm %s!", g_set.cb_name[0] ? g_set.cb_name : "Cubot");
+    if (g_set.cb_lang == 2) snprintf(t, sizeof(t), "你好，我是%s！", g_set.cb_name[0] ? g_set.cb_name : "Cubot");
+    else snprintf(t, sizeof(t), "Hi, I'm %s!", g_set.cb_name[0] ? g_set.cb_name : "Cubot");
     say(t, 2500);
     react(1, 2, 1600);
     xz_say(t);                                           /* she says it out loud */
@@ -335,21 +350,30 @@ static void ai_stop(void)
 void cubot_ai_wake(void) { if (!s_ai) ai_start(true); else touch_alive(); }
 
 /* ---------------- settings sheet (BOOT button) ---------------- */
-static lv_obj_t *s_set_info, *s_set_wake, *s_set_snd;
+static lv_obj_t *s_set_info, *s_set_wake, *s_set_snd, *s_set_lang;
 static void set_paint(void)
 {
     if (!s_set) return;
     char t[300];
     int b = hw_battery_percent();
-    snprintf(t, sizeof(t), "%s\n\nPhone code  %04u\nVolume  %d\nWiFi  %s\nBattery  %s%d%%\nFirmware  %s\n\nSmart Watch page: WiFi + light login\nCubot page: everything else",
+    snprintf(t, sizeof(t), "%s\n\nPhone code  %04u\nVolume  %d\nWiFi  %s\nBattery  %s%d%%\nFirmware  %s",
              g_set.cb_name[0] ? g_set.cb_name : "Cubot", (unsigned)g_set.pair_code, g_set.volume,
              net_wifi_connected() ? g_set.ssid : (net_wifi_count() ? "saved, off until needed" : "not set up"),
              hw_charging() ? "+" : "", b < 0 ? 0 : b, esp_app_get_description()->version);
     lv_label_set_text(s_set_info, t);
     lv_label_set_text(lv_obj_get_child(s_set_wake, 0), g_set.cb_nowake ? "\"Hey Cubot\": off" : "\"Hey Cubot\": on");
     lv_obj_set_style_bg_color(s_set_wake, lv_color_hex(g_set.cb_nowake ? C_CARD : 0x115E59), 0);
+    static const char *LN[] = {"Language: Auto (same as you)", "Language: English", "Language: 中文"};
+    lv_label_set_text(lv_obj_get_child(s_set_lang, 0), LN[g_set.cb_lang < 3 ? g_set.cb_lang : 0]);
     lv_label_set_text(lv_obj_get_child(s_set_snd, 0), g_set.mute ? "Sound: off" : "Sound: on");
     lv_obj_set_style_bg_color(s_set_snd, lv_color_hex(g_set.mute ? C_CARD : 0x115E59), 0);
+}
+static void set_lang_cb(lv_event_t *e)
+{
+    g_set.cb_lang = (g_set.cb_lang + 1) % 3;
+    store_save();
+    set_paint();
+    ui_toast(g_set.cb_lang == 2 ? "下次跟她说话时生效" : "Takes effect the next time you talk to her");
 }
 static void set_snd_cb(lv_event_t *e)
 {
@@ -397,6 +421,9 @@ static void set_open(void)
     lv_obj_set_width(s_set_info, 360);
     lv_label_set_long_mode(s_set_info, LV_LABEL_LONG_WRAP);
     lv_obj_align(s_set_info, LV_ALIGN_TOP_MID, 0, 40);
+    s_set_lang = ui_pill_btn(s_set, "", C_CARD, 0x46D6C6, 366, 52);
+    lv_obj_set_pos(s_set_lang, 22, 288);
+    lv_obj_add_event_cb(s_set_lang, set_lang_cb, LV_EVENT_CLICKED, NULL);
     s_set_snd = ui_pill_btn(s_set, "", C_CARD, C_TEXT, 170, 52);
     lv_obj_set_pos(s_set_snd, 22, 348);
     lv_obj_add_event_cb(s_set_snd, set_snd_cb, LV_EVENT_CLICKED, NULL);
@@ -528,6 +555,11 @@ int cubot_alarms_json(char *o, int n)
 }
 
 /* ---------------- sensors ---------------- */
+/* On a wrist there is no "upright": the watch is held at all sorts of angles. So her eyes follow
+ * how the wrist MOVES relative to how it is being held (a slowly adapting baseline), and the
+ * gestures are wrist ones: raise it to look at her, turn it away and she naps, walk and she
+ * bounces along, shake hard and she gets dizzy. */
+
 static void read_motion(int64_t now)
 {
     static float last_g = 1;
@@ -535,9 +567,16 @@ static void read_motion(int64_t now)
     static int64_t jolt_win;
     float x, y, z;
     hw_accel(&x, &y, &z);
-    s_x += (clampf(x, -1, 1) - s_x) * 0.3f;
-    s_y += (clampf(y, -1, 1) - s_y) * 0.3f;
+    if (!s_base_ok) { s_bx = x; s_by = y; s_base_ok = true; }
+    s_bx += (x - s_bx) * 0.015f;                         /* ~3 s to settle into a new pose */
+    s_by += (y - s_by) * 0.015f;
+    s_x += (clampf((x - s_bx) * 2.2f, -1, 1) - s_x) * 0.3f;
+    s_y += (clampf((y - s_by) * 2.2f, -1, 1) - s_y) * 0.3f;
     s_z = z;
+    if (!s_base_ok_z && fabsf(z) > 0.6f) { s_zup = z > 0 ? 1 : -1; s_base_ok_z = true; }   /* first guess: as found at start */
+    z *= s_zup;                                          /* from here on +z = screen facing you */
+
+    /* direction for the phone page (absolute) */
     const char *dr = "UPRIGHT";
     if (z < -0.6f) dr = "UPSIDE DOWN";
     else if (x > 0.55f) dr = "TILT LEFT";
@@ -545,6 +584,25 @@ static void read_motion(int64_t now)
     else if (y > 0.55f) dr = "TILT BACK";
     else if (y < -0.55f) dr = "TILT FORWARD";
     if (strcmp(dr, s_dr)) { s_dr = dr; status_changed(); }
+
+    /* wrist raise: the screen comes up to face you */
+    if (z < s_zmin || now - s_zmin_at > 1200) { s_zmin = z; s_zmin_at = now; }
+    if (z > 0.75f && s_zmin < 0.3f && now > s_raise_cool) {
+        s_raise_cool = now + 3000;
+        s_zmin = z;
+        if (s_st == ST_SLEEPING) wake_up();
+        else if (s_st == ST_ACTIVE && !s_ai) { react(3, 0, 700); s_gaze[0] = 0; s_gaze[1] = -6; }   /* looks up at you */
+        touch_alive();
+    }
+
+    /* screen turned away (arm down, palm up): nap soon, nobody is looking */
+    if (z < -0.15f) { if (!s_away_since) s_away_since = now; }
+    else s_away_since = 0;
+    if (s_away_since && now - s_away_since > 5000 && s_st == ST_ACTIVE && !s_ai && !s_tmr_end) { s_away_since = 0; go_sleep(); }
+
+    /* walking: steps from the step counter */
+    if (hw_steps() > 0) s_walk_until = now + 1500;
+
     float g = sqrtf(x * x + y * y + z * z);
     if (fabsf(g - last_g) > 1.3f) {                      /* a hard jolt (an arm swing while walking stays below) */
         if (now - jolt_win > 1000) { jolt_win = now; jolts = 0; }
@@ -567,10 +625,27 @@ static void face_touch(lv_event_t *e)
     lv_event_code_t c = lv_event_get_code(e);
     int64_t now = now_ms();
     touch_alive();
-    if (c == LV_EVENT_PRESSED) { s_press_at = now; s_pressing = true; s_said_hello = false; }
+    lv_point_t p = {0};
+    lv_indev_t *in = lv_indev_active();
+    if (in) lv_indev_get_point(in, &p);
+    static lv_point_t p0;
+    if (c == LV_EVENT_PRESSED) {
+        s_press_at = now; s_pressing = true; s_said_hello = false; p0 = p; s_finger = false;
+        if (fabsf(s_z) > 0.4f) { s_zup = s_z > 0 ? 1 : -1; s_base_ok_z = true; }   /* touching = looking at her */
+    }
+    else if (c == LV_EVENT_PRESSING) {
+        if (!s_finger && (abs(p.x - p0.x) > 18 || abs(p.y - p0.y) > 18) && s_st != ST_PETTING) s_finger = true;
+        if (s_finger) {                                  /* eye area centre: (205, 206) on screen */
+            s_fx = clampf((p.x - 205) / 192.0f * 16, -12, 12);
+            s_fy = clampf((p.y - 206) / 140.0f * 9, -7, 7);
+        }
+    }
     else if (c == LV_EVENT_RELEASED || c == LV_EVENT_PRESS_LOST) {
-        bool tap = s_pressing && now - s_press_at < 450;
+        bool tap = s_pressing && now - s_press_at < 450 && !s_finger;
+        bool dragged = s_finger;
         s_pressing = false;
+        s_finger = false;
+        if (dragged) return;
         if (s_st == ST_PETTING) { to_active(); return; }
         if (!tap) return;
         if (s_st == ST_ALARM) stop_alarm(false);
@@ -647,10 +722,10 @@ static void tick(lv_timer_t *tm)
     /* timed states */
     if ((s_st == ST_REACTING || s_st == ST_WAKING) && now > s_until) to_active();
     if (s_st == ST_ACTIVE && !s_ai) {
-        int want = !strcmp(s_dr, "UPSIDE DOWN") ? 12 : 0;
-        if (s_em != want) { s_em = want; status_changed(); }
+        int wmv = now < s_walk_until ? 1 : 0;              /* walking with you: a little bounce */
+        if (s_em != 0 || s_mv != wmv) { s_em = 0; s_mv = wmv; status_changed(); }
     }
-    if (s_pressing && (s_st == ST_ACTIVE || s_st == ST_PETTING) && now - s_press_at > 450) {
+    if (s_pressing && !s_finger && (s_st == ST_ACTIVE || s_st == ST_PETTING) && now - s_press_at > 450) {
         if (s_st != ST_PETTING) { s_st = ST_PETTING; s_em = 1; s_mv = 6; status_changed(); }
         if (((now - s_press_at) / 600) != ((now - s_press_at - 40) / 600)) buzz(12, false);   /* purr */
         if (!s_said_hello && now - s_press_at > 2000) { s_said_hello = true; hello(); s_st = ST_PETTING; s_em = 1; s_mv = 6; }
@@ -758,6 +833,7 @@ void cubot_start(void)
     lv_obj_remove_flag(s_scr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_scr, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_scr, face_touch, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_scr, face_touch, LV_EVENT_PRESSING, NULL);
     lv_obj_add_event_cb(s_scr, face_touch, LV_EVENT_RELEASED, NULL);
     lv_obj_add_event_cb(s_scr, face_touch, LV_EVENT_PRESS_LOST, NULL);
     s_canvas = lv_canvas_create(s_scr);
