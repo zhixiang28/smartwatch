@@ -373,7 +373,7 @@ $('btnConn').onclick = async () => {
   try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
   if (dev && dev.gatt.connected) { dev.gatt.disconnect(); return; }
   try {
-    dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'FishWatch' }], optionalServices: [SVC] });
+    dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'FishWatch' }, { services: [SVC] }], optionalServices: [SVC] });   /* the Cubot build advertises its own name */
     dev.ongattserverdisconnected = onDisc;   /* the same device object comes back on reconnect: don't stack listeners */
     setState('正在连接…');
     const srv = await (await dev.gatt.connect()).getPrimaryService(SVC);
