@@ -136,7 +136,7 @@ static int ota_post(const char *url, const char *body, char *out, int outlen)
     esp_http_client_set_header(c, "Device-Id", mac);
     esp_http_client_set_header(c, "Client-Id", g_set.xz_uuid);
     esp_http_client_set_header(c, "User-Agent", ua);
-    esp_http_client_set_header(c, "Accept-Language", "zh-CN");
+    esp_http_client_set_header(c, "Accept-Language", IS_CUBOT ? "en-US" : "zh-CN");
     esp_http_client_set_header(c, "Content-Type", "application/json");
     int st = -1, len = 0;
     esp_err_t e = ESP_FAIL;
@@ -170,13 +170,13 @@ static int check_server(void)
     char *body = heap_caps_malloc(1024, MALLOC_CAP_SPIRAM), *resp = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
     if (!body || !resp) { free(body); free(resp); fail("内存不足"); return -1; }
     snprintf(body, 1024,
-             "{\"version\":2,\"language\":\"zh-CN\",\"flash_size\":16777216,\"mac_address\":\"%s\",\"uuid\":\"%s\","
+             "{\"version\":2,\"language\":\"%s\",\"flash_size\":16777216,\"mac_address\":\"%s\",\"uuid\":\"%s\","
              "\"chip_model_name\":\"esp32s3\",\"chip_info\":{\"model\":9,\"cores\":2,\"revision\":0,\"features\":18},"
              "\"application\":{\"name\":\"fishwatch\",\"version\":\"%s\",\"compile_time\":\"%sT%sZ\",\"idf_version\":\"%s\",\"elf_sha256\":\"\"},"
              "\"partition_table\":[],\"ota\":{\"label\":\"factory\"},"
              "\"board\":{\"type\":\"waveshare-esp32-s3-touch-amoled-2.06\",\"name\":\"FishWatch\",\"mac\":\"%s\"},"
              "\"protocol\":{\"features\":{\"mcp\":true,\"aec\":false}}}",
-             mac, g_set.xz_uuid, app->version, app->date, app->time, app->idf_ver, mac);
+             IS_CUBOT ? "en-US" : "zh-CN", mac, g_set.xz_uuid, app->version, app->date, app->time, app->idf_ver, mac);
     int st = ota_post(ota_url(), body, resp, 4096);
     int ret = -1;
     if (st != 200) {
@@ -484,7 +484,8 @@ static void ctl_task(void *arg)
             if (s_auto && s_greet) {
                 /* woken by "你好小智": tell the server, it answers with a greeting, then we listen */
                 s_greet = false;
-                send_json("{\"session_id\":\"%s\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"你好小智\"%s}", NULL);
+                send_json(IS_CUBOT ? "{\"session_id\":\"%s\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"Jarvis\"%s}"
+                                   : "{\"session_id\":\"%s\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"你好小智\"%s}", NULL);
                 s_st = XZ_THINK;
                 s_listen_since = now_ms();
             }
@@ -511,7 +512,7 @@ static void ctl_task(void *arg)
                 if (s_st == XZ_LISTEN && !s_paused && now_ms() - s_listen_since > (s_by_wake ? 30000 : 120000)) {
                     s_paused = true;                      /* nothing said for a while: stop listening to save battery */
                     auto_pause();
-                    if (s_by_wake && ui_lock(500)) { lv_async_call(go_home_async, NULL); ui_unlock(); }   /* back to the watch face */
+                    if (s_by_wake && !IS_CUBOT && ui_lock(500)) { lv_async_call(go_home_async, NULL); ui_unlock(); }   /* back to the watch face (Cubot ends the session itself) */
                 }
                 if ((s_st == XZ_THINK || s_st == XZ_SPEAK) && !s_relisten && !s_spk_busy && !uxQueueMessagesWaiting(s_rxq)
                     && now_ms() - s_listen_since > 3000 && now_ms() - s_last_rx > 8000) s_relisten = true;   /* server went quiet without "tts stop": listen again anyway */
@@ -755,9 +756,9 @@ static void xl_task(void *arg)
  * firmware answers (mcp_server.cc): initialize, tools/list, tools/call. */
 static const char *MCP_TOOLS =
     "{\"tools\":["
-    "{\"name\":\"self.office_light.set\",\"description\":\"打开或关闭 Makerspace 办公室的灯。light: ceiling=天花板灯, wall=墙壁射灯, all=两盏都要；on: true=打开, false=关掉。用户说开灯/关灯但没说哪盏时用 all。\","
+    "{\"name\":\"self.office_light.set\",\"description\":\"Turn the Makerspace office lights (the user's smart light) on or off. 打开或关闭 Makerspace 办公室的灯。light: ceiling = ceiling light 天花板灯, wall = wall spotlight 墙壁射灯, all = both. on: true = on, false = off. If the user says lights on/off without saying which, use all.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"light\":{\"type\":\"string\",\"enum\":[\"ceiling\",\"wall\",\"all\"]},\"on\":{\"type\":\"boolean\"}},\"required\":[\"light\",\"on\"]}},"
-    "{\"name\":\"self.office_light.get\",\"description\":\"查询 Makerspace 办公室的天花板灯和墙壁射灯现在开着还是关着。\","
+    "{\"name\":\"self.office_light.get\",\"description\":\"Check whether the Makerspace office ceiling light and wall spotlight (the user's smart light) are on or off. 查询办公室灯现在开着还是关着。\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
     "]}";
 
@@ -859,6 +860,24 @@ static void xz_shut(void)
     s_want_listen = false;
     s_mic_on = false;
     s_play = false;
+}
+
+/* Cubot build: an AI session driven by the Cubot face instead of the 小智 screen */
+void xz_session_start(bool from_wake)
+{
+    if (from_wake) xz_from_wake();
+    xz_open(0);
+}
+void xz_session_end(void) { xz_shut(); xz_save_if_needed(); }
+bool xz_session_active(void) { return s_want; }
+bool xz_paused(void) { return s_paused; }
+const char *xz_error(void) { return s_err; }
+void xz_texts(char *user, int ulen, char *bot, int blen)
+{
+    taskENTER_CRITICAL(&s_txt_mux);
+    snprintf(user, ulen, "%s", s_user);
+    snprintf(bot, blen, "%s", s_bot);
+    taskEXIT_CRITICAL(&s_txt_mux);
 }
 
 static void talk_down(void)

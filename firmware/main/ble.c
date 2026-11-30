@@ -33,6 +33,16 @@ static const ble_uuid128_t UUID_LOC = FW_UUID(0x07);
 static const ble_uuid128_t UUID_DATA = FW_UUID(0x08);
 static const ble_uuid128_t UUID_NOTIF = FW_UUID(0x09);   /* phone notification: "app\ntitle\ntext" */
 
+/* Cubot service, same as the Cubot desk robot: 8a3f100X-2b7c-4d8e-9a61-4f2c7e5b0c01 */
+#define CB_UUID(x) BLE_UUID128_INIT(0x01, 0x0c, 0x5b, 0x7e, 0x2c, 0x4f, 0x61, 0x9a, 0x8e, 0x4d, 0x7c, 0x2b, x, 0x10, 0x3f, 0x8a)
+#ifdef CUBOT_BUILD
+static const ble_uuid128_t UUID_CB_SVC = CB_UUID(0x00);
+static const ble_uuid128_t UUID_CB_CMD = CB_UUID(0x01);
+static const ble_uuid128_t UUID_CB_STATUS = CB_UUID(0x02);
+static const ble_uuid128_t UUID_CB_ALARMS = CB_UUID(0x03);
+#endif
+static uint16_t s_cb_status_h, s_cb_alarms_h;
+
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 
 static bool s_inited;                 /* defined again below (tentative definition) */
@@ -324,7 +334,49 @@ static int access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
     return 0;
 }
 
+__attribute__((unused)) static int cubot_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    int k = (int)(intptr_t)arg;
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        char *b = malloc(1100);
+        if (!b) return BLE_ATT_ERR_INSUFFICIENT_RES;
+        int n = k == 2 ? cubot_status_json(b, 1100) : cubot_alarms_json(b, 1100);
+        int rc = os_mbuf_append(ctxt->om, b, n);
+        free(b);
+        return rc ? BLE_ATT_ERR_INSUFFICIENT_RES : 0;
+    }
+    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR && k == 1) {
+        char buf[160];
+        uint16_t len = 0;
+        if (ble_hs_mbuf_to_flat(ctxt->om, buf, sizeof(buf) - 1, &len) != 0) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        buf[len] = 0;
+        cubot_cmd_post(buf);
+        return 0;
+    }
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
+void ble_cubot_changed(int which)
+{
+    if (!IS_CUBOT || !s_inited || !ble_connected()) return;
+    ble_gatts_chr_updated(which ? s_cb_alarms_h : s_cb_status_h);
+}
+
+const char *ble_device_name(void) { return IS_CUBOT && g_set.cb_name[0] ? g_set.cb_name : "FishWatch"; }
+
 static const struct ble_gatt_svc_def s_svcs[] = {
+#ifdef CUBOT_BUILD
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &UUID_CB_SVC.u,
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            { .uuid = &UUID_CB_CMD.u, .access_cb = cubot_access, .arg = (void *)1, .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP },
+            { .uuid = &UUID_CB_STATUS.u, .access_cb = cubot_access, .arg = (void *)2, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_cb_status_h },
+            { .uuid = &UUID_CB_ALARMS.u, .access_cb = cubot_access, .arg = (void *)3, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_cb_alarms_h },
+            { 0 }
+        },
+    },
+#endif
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &UUID_SVC.u,
@@ -431,6 +483,30 @@ static void advertise(void)
 {
     struct ble_hs_adv_fields f = {0};
     const char *name = ble_svc_gap_device_name();
+#ifdef CUBOT_BUILD
+    {   /* the Cubot page looks for its service UUID; the Smart Watch page for ours: one in each packet */
+        struct ble_hs_adv_fields a = {0};
+        a.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+        a.uuids128 = (ble_uuid128_t *)&UUID_CB_SVC;
+        a.num_uuids128 = 1;
+        a.uuids128_is_complete = 0;
+        a.appearance = 0x00C0;                       /* watch */
+        a.appearance_is_present = 1;
+        ble_gap_adv_set_fields(&a);
+        struct ble_hs_adv_fields r = {0};
+        r.name = (uint8_t *)name;
+        r.name_len = strlen(name) > 8 ? 8 : strlen(name);
+        r.name_is_complete = strlen(name) <= 8;
+        r.uuids128 = (ble_uuid128_t *)&UUID_SVC;
+        r.num_uuids128 = 1;
+        r.uuids128_is_complete = 0;
+        ble_gap_adv_rsp_set_fields(&r);
+        struct ble_gap_adv_params p = { .conn_mode = BLE_GAP_CONN_MODE_UND, .disc_mode = BLE_GAP_DISC_MODE_GEN,
+                                        .itvl_min = 160, .itvl_max = 320 };
+        ble_gap_adv_start(s_addr_type, NULL, BLE_HS_FOREVER, &p, gap_cb, NULL);
+        return;
+    }
+#endif
     f.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
     f.name = (uint8_t *)name;
     f.name_len = strlen(name);
@@ -485,7 +561,7 @@ static void ble_do_init(void)
     ble_svc_gatt_init();
     ble_gatts_count_cfg(s_svcs);
     ble_gatts_add_svcs(s_svcs);
-    ble_svc_gap_device_name_set("FishWatch");
+    ble_svc_gap_device_name_set(ble_device_name());
     nimble_port_freertos_init(host_task);
     s_inited = true;
 }
@@ -510,6 +586,15 @@ static void ble_lazy_init(void)
 
 bool ble_is_on(void) { return s_on; }
 
+/* the Cubot was renamed: new GAP name and adverts */
+void ble_readvertise(void)
+{
+    if (!s_inited) return;
+    ble_svc_gap_device_name_set(ble_device_name());
+    if (ble_gap_adv_active()) ble_gap_adv_stop();
+    if (s_on && s_synced) advertise();
+}
+
 void ble_start(void)
 {
     s_on = true;
@@ -532,7 +617,7 @@ void ble_stop(void)
 
 void ble_poll(void)
 {
-    if (s_on && !g_set.notif_on && !ble_connected() && esp_timer_get_time() - s_idle_since > 180LL * 1000000) ble_stop();
+    if (s_on && !IS_CUBOT && !g_set.notif_on && !ble_connected() && esp_timer_get_time() - s_idle_since > 180LL * 1000000) ble_stop();
 }
 
 /* Bluetooth stays off (no RAM taken) until it is switched on. */

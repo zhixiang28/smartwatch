@@ -14,6 +14,8 @@
 #include "model_path.h"
 #include "app.h"
 
+#define WAKE_ON() (IS_CUBOT ? !g_set.cb_nowake : g_set.wake_on)   /* Cubot: "Jarvis" is on unless switched off */
+
 static const char *TAG = "wake";
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile int s_users;            /* others recording right now */
@@ -46,6 +48,7 @@ static void fire_async(void *arg)
 {
     power_wake();
     sound_play(SND_CLICK);
+    if (IS_CUBOT) { cubot_ai_wake(); return; }
     xz_from_wake();
     ui_open_app(app_xiaozhi, lv_color_hex(0x14B8A6));
 }
@@ -64,7 +67,7 @@ static void wake_task(void *arg)
     esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "wake", &pm);
     if (!frame || !buf) { ESP_LOGE(TAG, "no memory"); s_task = NULL; vTaskDelete(NULL); return; }
     for (;;) {
-        if (!g_set.wake_on || s_users > 0 || s_heard) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)); continue; }
+        if (!WAKE_ON() || s_users > 0 || s_heard) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)); continue; }
         esp_codec_dev_handle_t mic = bsp_audio_codec_microphone_init();
         /* the speaker shares the I2S clock: 24 kHz like everything else, resampled to 16 kHz here */
         esp_codec_dev_sample_info_t fs = { .sample_rate = 24000, .channel = 4, .bits_per_sample = 16, .channel_mask = 0x0F };
@@ -76,7 +79,7 @@ static void wake_task(void *arg)
         uint32_t phase = 0;
         int16_t prev = 0;
         wn->clean(md);
-        while (g_set.wake_on && s_users == 0) {
+        while (WAKE_ON() && s_users == 0) {
             if (esp_codec_dev_read(mic, frame, 256 * 4 * 2) != ESP_CODEC_DEV_OK) break;
             for (;;) {
                 uint32_t idx = phase >> 16;
@@ -87,7 +90,7 @@ static void wake_task(void *arg)
                 if (n == chunk) {
                     n = 0;
                     if (wn->detect(md, buf) == WAKENET_DETECTED) {
-                        ESP_LOGI(TAG, "你好小智!");
+                        ESP_LOGI(TAG, "wake word heard");
                         s_heard = true;
                         break;
                     }
@@ -111,11 +114,11 @@ static void wake_task(void *arg)
 void wake_apply(void)
 {
     if (g_safe_mode) return;
-    if (g_set.wake_on && !s_models) {
+    if (WAKE_ON() && !s_models) {
         s_models = esp_srmodel_init("model");             /* called from app_main or the UI task: internal stack */
         if (!s_models) { ESP_LOGE(TAG, "no model partition"); return; }
     }
-    if (g_set.wake_on && !s_task)
+    if (WAKE_ON() && !s_task)
         xTaskCreateWithCaps(wake_task, "wake", 16384, NULL, 4, &s_task, MALLOC_CAP_SPIRAM);
     if (s_task) xTaskNotifyGive(s_task);
 }

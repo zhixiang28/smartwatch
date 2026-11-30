@@ -70,6 +70,12 @@ typedef struct {
     uint8_t wifi_keep;      /* WiFi stays connected all the time (faster 小智 etc.; uses more battery) */
     uint8_t wake_on;        /* "你好小智" wake word listens in the background (appended: keep field order) */
     char radio_name[48];    /* name of the custom station (from 找电台), "" = 自订电台 */
+    /* Cubot build (appended) */
+    uint8_t cb_init;        /* 0xC5 once the Cubot defaults below are set */
+    char cb_name[12];
+    uint16_t cb_sleep;      /* seconds awake before she naps, 0 = never */
+    uint8_t cb_clock, cb_vib, cb_gx, cb_gy, cb_nowake;
+    struct { uint8_t used, h, m, d, on; char label[41]; } cb_alarm[5];
 } settings_t;
 
 typedef struct { bool ok; float temp, tmax, tmin; int code, hum; char upd[8]; } weather_t;
@@ -243,7 +249,31 @@ void mic_claim(void);                 /* recording: the wake-word listener lets 
 void mic_release(void);
 void wake_apply(void);                /* start / stop the "你好小智" listener after g_set.wake_on changed */
 bool wake_listening(void);
-void xz_from_wake(void);              /* the next 小智 session was started by the wake word */           /* floating music controls */
+void xz_from_wake(void);              /* the next 小智 session was started by the wake word */
+/* AI session without the 小智 screen (Cubot build) */
+void xz_session_start(bool from_wake);
+void xz_session_end(void);
+bool xz_session_active(void);
+bool xz_paused(void);
+void xz_texts(char *user, int ulen, char *bot, int blen);
+const char *xz_error(void);
+void hw_accel(float *x, float *y, float *z);
+/* Cubot build */
+#ifdef CUBOT_BUILD
+#define IS_CUBOT 1
+#else
+#define IS_CUBOT 0
+#endif
+void cubot_start(void);
+bool cubot_button(int button);         /* true = handled */
+void cubot_cmd_post(const char *cmd);  /* from Bluetooth: queued for the UI task */
+int cubot_status_json(char *buf, int len);
+int cubot_alarms_json(char *buf, int len);
+void cubot_ai_wake(void);              /* "Jarvis" heard */
+void cubot_home(void);
+void ble_cubot_changed(int which);     /* 0 status, 1 alarms: notify subscribed phones */
+const char *ble_device_name(void);
+void ble_readvertise(void);           /* floating music controls */
 bool net_wifi_busy(void);
 void net_wifi_keep(bool on);          /* WiFi always connected, instead of on demand */
 void radio_stop(void);

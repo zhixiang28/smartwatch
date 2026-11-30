@@ -114,6 +114,7 @@ static void retire(lv_obj_t **pscr)
 
 void ui_go_home(void)
 {
+    if (IS_CUBOT) { cubot_home(); return; }
     if (lv_screen_active() == s_tank) return;
     lv_screen_load_anim(s_tank, LV_SCREEN_LOAD_ANIM_FADE_IN, 160, 0, false);
     retire(&s_app);
@@ -235,6 +236,7 @@ void ui_close_control(void)
 void ui_button_event(int button)
 {
     lv_obj_t *a = lv_screen_active();
+    if (IS_CUBOT && cubot_button(button)) { if (power_is_off()) power_wake(); return; }   /* Cubot: talk / settings / turn on */
     if (power_is_off()) { power_wake(); return; }       /* a press on a dark screen only wakes it */
     lv_display_trigger_activity(NULL);
     hw_haptic(15);

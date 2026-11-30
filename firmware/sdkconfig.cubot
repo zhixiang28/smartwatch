@@ -1,0 +1,3 @@
+# Cubot build overlay (on top of sdkconfig.defaults): English wake word "Jarvis"
+# CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS is not set
+CONFIG_SR_WN_WN9_JARVIS_TTS=y

@@ -178,9 +178,10 @@ static void rep_step(float g)
  * twice a second. Count each swing above 1.12 g followed by a dip under 0.92 g,
  * 0.28-2 s apart. The first steps of a walk are only counted once 6 steps in a row. */
 static volatile uint32_t s_steps_new, s_motion;
-static volatile float s_ax, s_ay;
+static volatile float s_ax, s_ay, s_az;
 uint32_t hw_motion(void) { uint32_t m = s_motion; s_motion = 0; return m; }
 void hw_tilt(float *x, float *y) { *x = s_ax; *y = s_ay; }
+void hw_accel(float *x, float *y, float *z) { *x = s_ax; *y = s_ay; *z = s_az; }
 uint32_t hw_steps(void) { uint32_t n = s_steps_new; s_steps_new = 0; return n; }
 static void step_step(float g)
 {
@@ -255,7 +256,7 @@ static void hw_task(void *arg)
             float x, y, z;
             if (imu_read_xyz(&x, &y, &z)) {
                 float g = sqrtf(x * x + y * y + z * z);
-                s_ax = x; s_ay = y;
+                s_ax = x; s_ay = y; s_az = z;
                 if (fabsf(g - 1.0f) > 0.06f) s_motion++;
                 step_step(g);
                 if (s_raise_on) raise_step(x, y, z);
