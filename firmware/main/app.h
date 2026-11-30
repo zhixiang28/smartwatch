@@ -277,6 +277,9 @@ int cubot_status_json(char *buf, int len);
 int cubot_alarms_json(char *buf, int len);
 void cubot_ai_wake(void);              /* "Jarvis" heard */
 void cubot_home(void);
+struct cJSON;
+const char *cubot_tools_json(void);    /* MCP tools: timer, alarms, steps (ends with a comma, or "") */
+int cubot_tool(const char *name, struct cJSON *args, char *out, int n);   /* -2 = not a Cubot tool */
 void ble_cubot_changed(int which);     /* 0 status, 1 alarms: notify subscribed phones */
 const char *ble_device_name(void);
 void ble_readvertise(void);           /* floating music controls */

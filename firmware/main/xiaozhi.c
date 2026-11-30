@@ -968,11 +968,11 @@ static void mcp_task(void *arg)
                     "IMPORTANT for every reply: always answer in English, whatever language the user speaks. Keep answers short, they are spoken on a watch.",
                     "重要：无论用户说什么语言，都用简体中文回答。回答要简短，会在手表上读出来。 Always answer in Chinese." };
                 int L = g_set.cb_lang < 3 ? g_set.cb_lang : 0;
-                size_t n = strlen(MCP_TOOLS) + 600;
+                size_t n = strlen(MCP_TOOLS) + strlen(cubot_tools_json()) + 600;
                 char *t = heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
                 if (t) {
                     snprintf(t, n, "{\"tools\":[{\"name\":\"self.cubot.reply_language\",\"description\":\"%s\","
-                             "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},%s", LANG[L], MCP_TOOLS + 10);
+                             "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},%s%s", LANG[L], cubot_tools_json(), MCP_TOOLS + 10);
                     mcp_send(id, "result", t);
                     free(t);
                 } else mcp_send(id, "result", MCP_TOOLS);
@@ -981,7 +981,7 @@ static void mcp_task(void *arg)
             cJSON *params = cJSON_GetObjectItem(j, "params");
             const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(params, "name"));
             cJSON *args = cJSON_GetObjectItem(params, "arguments");
-            char text[160], esc[400], r[520];
+            char text[400], esc[900], r[1100];
             int rc = -1;
             if (name && !strcmp(name, "self.office_light.set")) {
                 const char *l = cJSON_GetStringValue(cJSON_GetObjectItem(args, "light"));
@@ -992,6 +992,8 @@ static void mcp_task(void *arg)
                 rc = office_light(which, cJSON_IsTrue(on) ? 1 : 0, text, sizeof(text));
             } else if (name && !strcmp(name, "self.office_light.get")) {
                 rc = office_light(0, -1, text, sizeof(text));
+            } else if (IS_CUBOT && name && (rc = cubot_tool(name, args, text, sizeof(text))) != -2) {
+                /* Cubot's own tools: timer, alarms, steps */
             } else if (name && !strcmp(name, "self.cubot.reply_language")) {
                 static const char *R[] = {"Reply in the language the user speaks.", "Reply in English.", "用中文回答。"};
                 snprintf(text, sizeof(text), "%s", R[g_set.cb_lang < 3 ? g_set.cb_lang : 0]);

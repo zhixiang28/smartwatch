@@ -23,6 +23,7 @@
 #include "bsp/esp-bsp.h"
 #include "bsp/display.h"
 #include "app.h"
+#include "cJSON.h"
 
 #ifdef CUBOT_BUILD
 static const char *TAG = "cubot";
@@ -603,7 +604,16 @@ static void read_motion(int64_t now)
     if (s_away_since && now - s_away_since > 5000 && s_st == ST_ACTIVE && !s_ai && !s_tmr_end) { s_away_since = 0; go_sleep(); }
 
     /* walking: steps from the step counter */
-    if (hw_steps() > 0) s_walk_until = now + 1500;
+    uint32_t st = hw_steps();
+    if (st > 0) {
+        s_walk_until = now + 1500;
+        time_t tt = time(NULL); struct tm tm; localtime_r(&tt, &tm);
+        if (net_time_valid() && g_set.step_day != tm.tm_yday) { g_set.step_day = tm.tm_yday; g_set.steps = 0; }
+        g_set.steps += st;
+    }
+    static int64_t step_saved;                           /* keep today's count across restarts */
+    static uint32_t steps_at_save;
+    if (now - step_saved > 15 * 60000 && g_set.steps != steps_at_save) { step_saved = now; steps_at_save = g_set.steps; store_save(); }
 
     float g = sqrtf(x * x + y * y + z * z);
     if (fabsf(g - last_g) > 1.3f) {                      /* a hard jolt (an arm swing while walking stays below) */
@@ -666,7 +676,8 @@ static void paint_labels(int64_t now)
     localtime_r(&t, &tm);
     int b = hw_battery_percent();
     char top[48];
-    if (net_time_valid()) snprintf(top, sizeof(top), "%02d:%02d%s%s%d%%", tm.tm_hour, tm.tm_min, b >= 0 ? "   " : "", hw_charging() ? "+" : "", b);
+    if (net_time_valid()) snprintf(top, sizeof(top), "%02d:%02d   %lu steps%s%s%d%%", tm.tm_hour, tm.tm_min, (unsigned long)g_set.steps,
+                                   b >= 0 ? "   " : "", hw_charging() ? "+" : "", b);
     else snprintf(top, sizeof(top), "%s%d%%", hw_charging() ? "+" : "", b);
     if (b < 0) top[strlen(top) - 3] = 0;
     lv_label_set_text(s_top, top);
@@ -891,7 +902,105 @@ void cubot_start(void)
     ESP_LOGI(TAG, "Cubot '%s' ready", g_set.cb_name);
 }
 
+/* ---------------- voice tools (the AI calls these): timer, alarms, steps ----------------
+ * Everything is done by talking to her; changes go through the same command queue the phone page
+ * uses, so the face, the phone page and the alarms stay in step. */
+const char *cubot_tools_json(void)
+{
+    return
+    "{\"name\":\"self.cubot.timer.set\",\"description\":\"Start a countdown timer on the user's watch (Cubot). seconds: length in seconds (e.g. 5 minutes = 300). 0 cancels the running timer. When it ends Cubot rings and shows Time's up.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"seconds\":{\"type\":\"integer\"}},\"required\":[\"seconds\"]}},"
+    "{\"name\":\"self.cubot.timer.get\",\"description\":\"How much time is left on the watch's countdown timer.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+    "{\"name\":\"self.cubot.alarm.set\",\"description\":\"Set an alarm on the user's watch (Cubot), up to 5 alarms. hour 0-23 and minute 0-59 in the user's local time; label: short text shown when it rings (English letters); repeat: once, daily, weekdays or weekends.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hour\":{\"type\":\"integer\"},\"minute\":{\"type\":\"integer\"},\"label\":{\"type\":\"string\"},\"repeat\":{\"type\":\"string\",\"enum\":[\"once\",\"daily\",\"weekdays\",\"weekends\"]}},\"required\":[\"hour\",\"minute\"]}},"
+    "{\"name\":\"self.cubot.alarm.list\",\"description\":\"List the alarms set on the user's watch.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+    "{\"name\":\"self.cubot.alarm.delete\",\"description\":\"Delete the watch alarm set for hour:minute (local time). Use hour -1 to delete all alarms.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hour\":{\"type\":\"integer\"},\"minute\":{\"type\":\"integer\"}},\"required\":[\"hour\"]}},"
+    "{\"name\":\"self.cubot.steps.get\",\"description\":\"How many steps the user has walked today, counted by the watch.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},";
+}
+
+static int jint(cJSON *a, const char *k, int def)
+{
+    cJSON *v = cJSON_GetObjectItem(a, k);
+    return cJSON_IsNumber(v) ? v->valueint : def;
+}
+
+int cubot_tool(const char *name, cJSON *args, char *out, int n)
+{
+    char cmd[96];
+    if (!strcmp(name, "self.cubot.timer.set")) {
+        int sec = jint(args, "seconds", -1);
+        if (sec < 0 || sec > 24 * 3600) { snprintf(out, n, "Invalid length"); return -1; }
+        snprintf(cmd, sizeof(cmd), "TIMER %d", sec);
+        cubot_cmd_post(cmd);
+        if (sec) snprintf(out, n, "Timer started: %d min %d s", sec / 60, sec % 60);
+        else snprintf(out, n, "Timer cancelled");
+        return 0;
+    }
+    if (!strcmp(name, "self.cubot.timer.get")) {
+        int left = s_tmr_end ? (int)((s_tmr_end - now_ms() + 999) / 1000) : 0;
+        if (left > 0) snprintf(out, n, "%d min %d s left", left / 60, left % 60);
+        else snprintf(out, n, "No timer running");
+        return 0;
+    }
+    if (!strcmp(name, "self.cubot.alarm.set")) {
+        int h = jint(args, "hour", -1), m = jint(args, "minute", 0);
+        if (h < 0 || h > 23 || m < 0 || m > 59) { snprintf(out, n, "Invalid time"); return -1; }
+        const char *rp = cJSON_GetStringValue(cJSON_GetObjectItem(args, "repeat"));
+        int d = !rp ? 0 : !strcmp(rp, "daily") ? 127 : !strcmp(rp, "weekdays") ? 62 : !strcmp(rp, "weekends") ? 65 : 0;
+        const char *lb = cJSON_GetStringValue(cJSON_GetObjectItem(args, "label"));
+        char lab[41];
+        int j = 0;
+        for (const char *p = lb ? lb : ""; *p && j < 40; p++) if (*p >= 0x20 && *p < 0x7F && *p != '"' && *p != '\\') lab[j++] = *p;
+        lab[j] = 0;
+        if (!j) strcpy(lab, "Alarm");
+        int slot = -1;
+        for (int i = 0; i < 5; i++) if (g_set.cb_alarm[i].used && g_set.cb_alarm[i].h == h && g_set.cb_alarm[i].m == m) slot = i;   /* same time: update it */
+        for (int i = 0; i < 5 && slot < 0; i++) if (!g_set.cb_alarm[i].used) slot = i;
+        if (slot < 0) { snprintf(out, n, "All 5 alarms are in use; delete one first"); return -1; }
+        snprintf(cmd, sizeof(cmd), "ALARM %d %d %d %d 1 %s", slot, h, m, d, lab);
+        cubot_cmd_post(cmd);
+        snprintf(out, n, "Alarm set for %02d:%02d (%s)%s", h, m, rp && d ? rp : "once", net_time_valid() ? "" : ". Note: the watch clock is not set yet");
+        return 0;
+    }
+    if (!strcmp(name, "self.cubot.alarm.list")) {
+        int k = snprintf(out, n, "Alarms:");
+        int cnt = 0;
+        for (int i = 0; i < 5 && k < n - 80; i++) {
+            if (!g_set.cb_alarm[i].used) continue;
+            int d = g_set.cb_alarm[i].d;
+            k += snprintf(out + k, n - k, " %02d:%02d %.20s %s (%s);", g_set.cb_alarm[i].h, g_set.cb_alarm[i].m, g_set.cb_alarm[i].label,
+                          d == 0 ? "once" : d == 127 ? "daily" : d == 62 ? "weekdays" : d == 65 ? "weekends" : "some days",
+                          g_set.cb_alarm[i].on ? "on" : "off");
+            cnt++;
+        }
+        if (!cnt) snprintf(out, n, "No alarms set");
+        return 0;
+    }
+    if (!strcmp(name, "self.cubot.alarm.delete")) {
+        int h = jint(args, "hour", -2), m = jint(args, "minute", -1), del = 0;
+        for (int i = 0; i < 5; i++) {
+            if (!g_set.cb_alarm[i].used) continue;
+            if (h == -1 || (g_set.cb_alarm[i].h == h && (m < 0 || g_set.cb_alarm[i].m == m))) {
+                snprintf(cmd, sizeof(cmd), "ALARM DEL %d", i);
+                cubot_cmd_post(cmd);
+                del++;
+            }
+        }
+        if (del) snprintf(out, n, "Deleted %d alarm(s)", del);
+        else snprintf(out, n, "No alarm at that time");
+        return 0;
+    }
+    if (!strcmp(name, "self.cubot.steps.get")) {
+        snprintf(out, n, "%lu steps today", (unsigned long)g_set.steps);
+        return 0;
+    }
+    return -2;
+}
+
 #else   /* FishWatch build: nothing of Cubot */
+const char *cubot_tools_json(void) { return ""; }
+int cubot_tool(const char *name, struct cJSON *args, char *out, int n) { return -2; }
 void cubot_start(void) {}
 bool cubot_button(int button) { return false; }
 void cubot_cmd_post(const char *cmd) {}
