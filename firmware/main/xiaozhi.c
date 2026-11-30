@@ -58,6 +58,15 @@ static bool s_held;                           /* the 小智 screen holds the mic
 static volatile bool s_vad_begin;             /* hands-free: speech started, "listen start" still to send */
 static volatile bool s_vad_speaking;          /* hands-free: the user is talking right now */
 static volatile int s_mic_lvl, s_mic_floor;   /* hands-free: loudness now / of the background */
+/* Cubot: reply-language relay (the server answers in its agent's language; the watch makes sure
+ * you hear the language chosen in settings, or in Auto the language you just spoke) */
+static volatile bool s_relay_drop;            /* this sentence is being re-spoken: drop the server's audio */
+static volatile int s_relay_busy;
+static QueueHandle_t s_relayq;
+static volatile int s_user_zh = -1;           /* language of what the user last said: 1 Chinese, 0 other */
+static TaskHandle_t s_relay_task;
+static bool has_cjk(const char *t);
+static void relay_post(const char *t);
 static volatile bool s_auto;                  /* 小智: hands-free (server detects the end of a sentence) */
 static volatile bool s_paused;                /* hands-free paused by a tap (or after 2 min of silence) */
 static volatile bool s_relisten;              /* 小智 finished talking: listen again once the speaker is quiet */
@@ -250,6 +259,7 @@ static void on_json(const char *data, size_t len)
     } else if (!strcmp(type, "stt")) {
         const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(j, "text"));
         if (t) set_txt(s_user, sizeof(s_user), t);
+        if (t && t[0]) s_user_zh = has_cjk(t) ? 1 : 0;
         if (s_st == XZ_LISTEN || s_st == XZ_READY) s_st = XZ_THINK;
         if (s_auto && s_mode == 0) {                      /* the server heard a sentence: mic off until 小智 has answered */
             s_mic_on = false;
@@ -271,9 +281,14 @@ static void on_json(const char *data, size_t len)
         }
         else if (state && !strcmp(state, "sentence_start")) {
             const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(j, "text"));
-            if (t) set_txt(s_bot, sizeof(s_bot), t);
+            if (t && IS_CUBOT && s_mode == 0) {
+                int want_zh = g_set.cb_lang == 2 ? 1 : g_set.cb_lang == 1 ? 0 : (s_user_zh >= 0 ? s_user_zh : 0);
+                if ((has_cjk(t) ? 1 : 0) != want_zh) { s_relay_drop = true; relay_post(t); }
+                else { s_relay_drop = false; set_txt(s_bot, sizeof(s_bot), t); }
+            } else if (t) set_txt(s_bot, sizeof(s_bot), t);
         } else if (state && !strcmp(state, "stop")) {
-            if (s_st == XZ_SPEAK || s_st == XZ_THINK) s_st = XZ_READY;
+            if ((s_st == XZ_SPEAK || s_st == XZ_THINK) && !s_relay_busy) s_st = XZ_READY;
+            s_relay_drop = false;
             if (s_auto) s_relisten = true;
         }
     }
@@ -313,7 +328,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             if (s_txt && d->payload_offset + d->data_len >= d->payload_len) { on_json(s_txt, s_txt_len); s_txt_len = 0; }
         } else if (d->op_code == 0x2 && d->payload_offset == 0 && d->data_len == d->payload_len && d->data_len > 0) {
             s_n_rx++;
-            if (!s_play || s_mode == 1) break;                                   /* aborted / translator: drop */
+            if (!s_play || s_mode == 1 || s_relay_drop) break;                   /* aborted / translator / re-spoken: drop */
             pkt_t *p = heap_caps_malloc(sizeof(pkt_t) + d->data_len, MALLOC_CAP_SPIRAM);
             if (!p) break;
             p->len = d->data_len;
@@ -514,7 +529,8 @@ static void ctl_task(void *arg)
                 if (!s_auto) continue;
                 /* 小智 finished (tts stop) and everything it sent has been played: listen again.
                  * s_play stays true until here, so the last words aren't cut off. */
-                if (s_relisten && !s_paused && !s_spk_busy && !uxQueueMessagesWaiting(s_rxq)) {
+                if (s_relisten && !s_paused && !s_spk_busy && !uxQueueMessagesWaiting(s_rxq)
+                    && !s_relay_busy && !(s_relayq && uxQueueMessagesWaiting(s_relayq))) {
                     s_relisten = false;
                     vTaskDelay(pdMS_TO_TICKS(300));       /* let the speaker's tail die out before the mic opens */
                     s_play = false;
@@ -806,6 +822,62 @@ void xz_say(const char *text)
     snprintf(s_say_text, sizeof(s_say_text), "%s", text);
     if (!s_say_task && xTaskCreateWithCaps(say_task, "say", 10240, NULL, 4, &s_say_task, MALLOC_CAP_SPIRAM) != pdPASS) { s_say_task = NULL; return; }
     xTaskNotifyGive(s_say_task);
+}
+
+static void relay_task(void *arg)
+{
+    char *q = heap_caps_malloc(1200, MALLOC_CAP_SPIRAM), *url = heap_caps_malloc(1400, MALLOC_CAP_SPIRAM);
+    char tr[480];
+    for (;;) {
+        char *t = NULL;
+        if (xQueueReceive(s_relayq, &t, portMAX_DELAY) != pdTRUE || !t) continue;
+        s_relay_busy = 1;
+        int want_zh = g_set.cb_lang == 2 ? 1 : g_set.cb_lang == 1 ? 0 : (s_user_zh >= 0 ? s_user_zh : 0);
+        const char *tl = want_zh ? "zh-CN" : "en";
+        uint8_t *buf = heap_caps_malloc(96 * 1024, MALLOC_CAP_SPIRAM);
+        tr[0] = 0;
+        if (q && url && buf && s_want && s_play) {
+            urlenc(t, q, 1200);
+            snprintf(url, 1400, "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=%s&dt=t&q=%s", tl, q);
+            int n = http_get(url, buf, 96 * 1024);
+            cJSON *j = n > 0 ? cJSON_Parse((char *)buf) : NULL;
+            cJSON *segs = j ? cJSON_GetArrayItem(j, 0) : NULL, *seg;
+            cJSON_ArrayForEach(seg, segs) {
+                const char *part = cJSON_GetStringValue(cJSON_GetObjectItem(seg, 0));
+                if (part && strlen(tr) + strlen(part) < sizeof(tr) - 1) strcat(tr, part);
+            }
+            cJSON_Delete(j);
+        }
+        if (!tr[0]) snprintf(tr, sizeof(tr), "%s", t);   /* translation failed: show the original */
+        set_txt(s_bot, sizeof(s_bot), tr);
+        if (q && url && buf && s_want && s_play) {
+            char say[190];
+            int k = snprintf(say, sizeof(say), "%s", tr);
+            if (k >= (int)sizeof(say)) {                 /* don't cut inside a UTF-8 character */
+                int e = sizeof(say) - 1;
+                while (e > 0 && ((unsigned char)say[e] & 0xC0) == 0x80) e--;
+                say[e] = 0;
+            }
+            urlenc(say, q, 1200);
+            snprintf(url, 1400, "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=%s&q=%s", tl, q);
+            int n = http_get(url, buf, 96 * 1024);
+            if (n > 0 && s_want && s_play) { s_st = XZ_SPEAK; play_mp3(buf, n); }
+        }
+        free(buf);
+        free(t);
+        if (!uxQueueMessagesWaiting(s_relayq)) { s_relay_busy = 0; if (s_st == XZ_SPEAK) s_st = XZ_READY; }
+    }
+}
+static void relay_post(const char *t)
+{
+    if (!s_relayq) s_relayq = xQueueCreate(12, sizeof(char *));
+    if (!s_relayq) return;
+    if (!s_relay_task && xTaskCreateWithCaps(relay_task, "xz_relay", 12288, NULL, 4, &s_relay_task, MALLOC_CAP_SPIRAM) != pdPASS) { s_relay_task = NULL; return; }
+    char *c = heap_caps_malloc(strlen(t) + 1, MALLOC_CAP_SPIRAM);
+    if (!c) return;
+    strcpy(c, t);
+    s_relay_busy = 1;
+    if (xQueueSend(s_relayq, &c, 0) != pdTRUE) free(c);
 }
 
 static void xl_task(void *arg)

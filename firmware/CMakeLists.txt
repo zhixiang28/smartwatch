@@ -5,7 +5,7 @@ set(PROJECT_VER "0.9.11")
 # Cubot build:  idf.py -B build_cubot -DCUBOT=1 -DSDKCONFIG=sdkconfig_cubot build
 # Same code, the Cubot face instead of the fish-tank watch face, "Jarvis" wake word, English AI.
 if(CUBOT)
-    set(PROJECT_VER "1.3.0-cubot")
+    set(PROJECT_VER "1.3.1-cubot")
     set(SDKCONFIG_DEFAULTS "sdkconfig.defaults;sdkconfig.cubot")
     add_compile_definitions(CUBOT_BUILD=1)
 endif()
