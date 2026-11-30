@@ -55,6 +55,8 @@ static volatile int s_n_tx, s_n_rx;          /* voice frames sent / reply frames
 static char s_last[40];                       /* last message type from the server */
 static volatile bool s_by_wake, s_greet;      /* this session was started by "你好小智" */
 static bool s_held;                           /* the 小智 screen holds the mic (wake listener off) */
+static volatile bool s_vad_begin;             /* hands-free: speech started, "listen start" still to send */
+static volatile bool s_vad_speaking;          /* hands-free: the user is talking right now */
 static volatile bool s_auto;                  /* 小智: hands-free (server detects the end of a sentence) */
 static volatile bool s_paused;                /* hands-free paused by a tap (or after 2 min of silence) */
 static volatile bool s_relisten;              /* 小智 finished talking: listen again once the speaker is quiet */
@@ -413,6 +415,12 @@ static bool ws_up(void)
 static void tx_task(void *arg)
 {
     for (;;) {
+        if (s_vad_begin && ws_up()) {                   /* hands-free: the user started talking */
+            s_vad_begin = false;
+            send_json("{\"session_id\":\"%s\",\"type\":\"listen\",\"state\":\"start\",\"mode\":\"manual\"%s}", NULL);
+            s_listening = true;
+            s_listen_since = esp_timer_get_time() / 1000;
+        } else if (s_vad_begin && s_lost) xTaskNotifyGive(s_ctl);   /* the server had closed: reconnect */
         if (!s_listening || !ws_up()) { vTaskDelay(pdMS_TO_TICKS(30)); continue; }
         pkt_t *p;
         if (xQueuePeek(s_txq, &p, pdMS_TO_TICKS(30)) == pdTRUE) {
@@ -423,10 +431,11 @@ static void tx_task(void *arg)
                 s_n_fail++;
                 if (xQueueReceive(s_txq, &p, 0) == pdTRUE) free(p);
             }                                           /* not connected: keep it for after the reconnect */
-        } else if (s_stop_pending && !s_mic_on && !s_mic_busy) {
+        } else if (s_stop_pending && (s_auto ? !s_vad_speaking : (!s_mic_on && !s_mic_busy))) {
             s_stop_pending = false;
             send_json("{\"session_id\":\"%s\",\"type\":\"listen\",\"state\":\"stop\"%s}", NULL);
             s_listening = false;
+            if (s_auto) { s_st = XZ_THINK; s_listen_since = esp_timer_get_time() / 1000; }
         }
     }
 }
@@ -437,10 +446,11 @@ static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 static void auto_listen(void)
 {
     pkt_t *p;
-    while (xQueueReceive(s_txq, &p, 0) == pdTRUE) free(p);
-    s_stop_pending = false;
-    send_json("{\"session_id\":\"%s\",\"type\":\"listen\",\"state\":\"start\",\"mode\":\"auto\"%s}", NULL);
-    s_listening = true;
+    if (!s_vad_speaking && !s_vad_begin) {
+        while (xQueueReceive(s_txq, &p, 0) == pdTRUE) free(p);
+        s_stop_pending = false;
+        s_listening = false;                  /* "listen start" goes out when the watch hears speech */
+    }
     s_mic_on = true;
     xTaskNotifyGive(s_mic);
     s_st = XZ_LISTEN;
@@ -515,7 +525,7 @@ static void ctl_task(void *arg)
                     if (s_by_wake && !IS_CUBOT && ui_lock(500)) { lv_async_call(go_home_async, NULL); ui_unlock(); }   /* back to the watch face (Cubot ends the session itself) */
                 }
                 if ((s_st == XZ_THINK || s_st == XZ_SPEAK) && !s_relisten && !s_spk_busy && !uxQueueMessagesWaiting(s_rxq)
-                    && now_ms() - s_listen_since > 3000 && now_ms() - s_last_rx > 8000) s_relisten = true;   /* server went quiet without "tts stop": listen again anyway */
+                    && now_ms() - s_listen_since > 3000 && now_ms() - s_last_rx > 5000) s_relisten = true;   /* server went quiet without "tts stop": listen again anyway */
             }
             ws_close();
             s_play = false;
@@ -523,6 +533,17 @@ static void ctl_task(void *arg)
             if (!s_want) break;
             /* closed by the server: no error, reconnect on the next press */
             s_lost = true;
+            if (s_auto && !s_paused) {
+                /* hands-free: keep listening on the watch; reconnect once the user speaks */
+                s_mic_on = true;
+                xTaskNotifyGive(s_mic);
+                s_st = XZ_LISTEN;
+                ESP_LOGI(TAG, "connection closed; reconnecting when you speak");
+                while (s_want && !s_paused && !s_vad_begin) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
+                if (!s_want) break;
+                if (s_paused) { while (s_want && s_paused) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500)); if (!s_want) break; }
+                continue;
+            }
             if (s_st != XZ_LISTEN) s_st = XZ_READY;
             ESP_LOGI(TAG, "connection closed; will reconnect on the next press");
             while (s_want && !s_want_listen && !(s_auto && !s_paused)) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
@@ -558,6 +579,10 @@ static void mic_task(void *arg)
         if (!mic || esp_codec_dev_open(mic, &fs) != ESP_CODEC_DEV_OK) { ESP_LOGW(TAG, "mic open failed"); mic_release(); continue; }
         esp_codec_dev_set_in_gain(mic, 30.0f);
         s_mic_busy = true;
+        enum { PRE = 8 };
+        pkt_t *pre[PRE] = {0};
+        int pre_head = 0, pre_n = 0, nf = 0, loud_n = 0, quiet_n = 0, talk_n = 0;
+        s_vad_speaking = false;
         int n16 = 0;
         uint32_t phase = 0;                                  /* 24k -> 16k: step 1.5 in 16.16 */
         int16_t prev = 0;
@@ -571,17 +596,54 @@ static void mic_task(void *arg)
                 phase += 0x18000;
                 if (n16 == 960) {
                     int len = opus_encode(enc, pcm16, 960, opus, 600);
-                    if (len > 0) {
-                        pkt_t *pk = heap_caps_malloc(sizeof(pkt_t) + len, MALLOC_CAP_SPIRAM);
-                        if (pk) {
-                            pk->len = len; memcpy(pk->d, opus, len);
-                            if (xQueueSend(s_txq, &pk, 0) != pdTRUE) {      /* full (~6 s): drop the oldest */
-                                pkt_t *old;
-                                if (xQueueReceive(s_txq, &old, 0) == pdTRUE) free(old);
-                                if (xQueueSend(s_txq, &pk, 0) != pdTRUE) free(pk);
+                    pkt_t *pk = len > 0 ? heap_caps_malloc(sizeof(pkt_t) + len, MALLOC_CAP_SPIRAM) : NULL;
+                    if (pk) { pk->len = len; memcpy(pk->d, opus, len); }
+                    bool send = true;
+                    if (s_auto && s_mode == 0 && pk) {
+                        /* hands-free: the server's own voice detection never fired with this mic, so
+                         * the watch decides: start on speech (with ~0.5 s before it), stop after a pause */
+                        int32_t sum = 0;
+                        for (int i = 0; i < 960; i++) sum += abs(pcm16[i]);
+                        int lvl = sum / 960;
+                        if (!nf) nf = lvl ? lvl : 1;
+                        if (!s_vad_speaking) nf += (lvl - nf) / (lvl < nf ? 4 : 40);   /* noise floor follows the quiet */
+                        if (nf < 20) nf = 20;
+                        bool loud = lvl > nf * 3 && lvl > 250;
+                        if (!s_vad_speaking) {
+                            loud_n = loud ? loud_n + 1 : 0;
+                            if (loud_n >= 2) {
+                                s_vad_speaking = true; quiet_n = 0; talk_n = 0;
+                                for (int i = 0; i < pre_n; i++) {        /* the words just before */
+                                    pkt_t *q = pre[(pre_head + PRE - pre_n + i) % PRE];
+                                    pre[(pre_head + PRE - pre_n + i) % PRE] = NULL;
+                                    if (q && xQueueSend(s_txq, &q, 0) != pdTRUE) free(q);
+                                }
+                                pre_n = 0;
+                                s_vad_begin = true;
+                                ESP_LOGI(TAG, "speech (level %d, floor %d)", lvl, nf);
+                            } else {                                    /* keep the last ~0.5 s */
+                                if (pre[pre_head]) free(pre[pre_head]);
+                                pre[pre_head] = pk; pk = NULL;
+                                pre_head = (pre_head + 1) % PRE;
+                                if (pre_n < PRE) pre_n++;
+                                send = false;
+                            }
+                        } else {
+                            quiet_n = loud || lvl > nf * 2 ? 0 : quiet_n + 1;
+                            if (quiet_n >= 13 || ++talk_n > 250) {     /* ~0.8 s pause, or 15 s of talking */
+                                s_vad_speaking = false; loud_n = 0;
+                                s_stop_pending = true;
+                                ESP_LOGI(TAG, "end of speech");
                             }
                         }
                     }
+                    if (pk && send) {
+                        if (xQueueSend(s_txq, &pk, 0) != pdTRUE) {      /* full (~6 s): drop the oldest */
+                            pkt_t *old;
+                            if (xQueueReceive(s_txq, &old, 0) == pdTRUE) free(old);
+                            if (xQueueSend(s_txq, &pk, 0) != pdTRUE) free(pk);
+                        }
+                    } else if (pk) free(pk);
                     n16 = 0;
                 }
             }
@@ -589,6 +651,8 @@ static void mic_task(void *arg)
             prev = frame[255 * 4];
         }
         esp_codec_dev_close(mic);
+        for (int i = 0; i < PRE; i++) free(pre[i]);
+        s_vad_speaking = false;
         mic_release();
         s_mic_busy = false;
     }
