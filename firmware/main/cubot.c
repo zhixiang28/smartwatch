@@ -335,19 +335,39 @@ static void ai_stop(void)
 void cubot_ai_wake(void) { if (!s_ai) ai_start(true); else touch_alive(); }
 
 /* ---------------- settings sheet (BOOT button) ---------------- */
-static lv_obj_t *s_set_info, *s_set_wake;
+static lv_obj_t *s_set_info, *s_set_wake, *s_set_snd;
 static void set_paint(void)
 {
     if (!s_set) return;
     char t[300];
     int b = hw_battery_percent();
-    snprintf(t, sizeof(t), "%s\n\nPhone code  %04u\nWiFi  %s\nBattery  %s%d%%\nFirmware  %s\n\nSmart Watch page: WiFi + light login\nCubot page: everything else",
-             g_set.cb_name[0] ? g_set.cb_name : "Cubot", (unsigned)g_set.pair_code,
+    snprintf(t, sizeof(t), "%s\n\nPhone code  %04u\nVolume  %d\nWiFi  %s\nBattery  %s%d%%\nFirmware  %s\n\nSmart Watch page: WiFi + light login\nCubot page: everything else",
+             g_set.cb_name[0] ? g_set.cb_name : "Cubot", (unsigned)g_set.pair_code, g_set.volume,
              net_wifi_connected() ? g_set.ssid : (net_wifi_count() ? "saved, off until needed" : "not set up"),
              hw_charging() ? "+" : "", b < 0 ? 0 : b, esp_app_get_description()->version);
     lv_label_set_text(s_set_info, t);
     lv_label_set_text(lv_obj_get_child(s_set_wake, 0), g_set.cb_nowake ? "\"Jarvis\": off" : "\"Jarvis\": on");
     lv_obj_set_style_bg_color(s_set_wake, lv_color_hex(g_set.cb_nowake ? C_CARD : 0x115E59), 0);
+    lv_label_set_text(lv_obj_get_child(s_set_snd, 0), g_set.mute ? "Sound: off" : "Sound: on");
+    lv_obj_set_style_bg_color(s_set_snd, lv_color_hex(g_set.mute ? C_CARD : 0x115E59), 0);
+}
+static void set_snd_cb(lv_event_t *e)
+{
+    g_set.mute = !g_set.mute;
+    g_set.dnd = 0;
+    store_save();
+    if (!g_set.mute) sound_play(SND_CLICK);
+    set_paint();
+}
+static void set_vol_cb(lv_event_t *e)
+{
+    int v = g_set.volume + (int)(intptr_t)lv_event_get_user_data(e);
+    g_set.volume = v < 10 ? 10 : v > 100 ? 100 : v;
+    sound_set_volume(g_set.volume);
+    if (g_set.mute) g_set.mute = 0;
+    store_save();
+    sound_play(SND_CLICK);
+    set_paint();
 }
 static void set_wake_cb(lv_event_t *e)
 {
@@ -377,6 +397,15 @@ static void set_open(void)
     lv_obj_set_width(s_set_info, 360);
     lv_label_set_long_mode(s_set_info, LV_LABEL_LONG_WRAP);
     lv_obj_align(s_set_info, LV_ALIGN_TOP_MID, 0, 40);
+    s_set_snd = ui_pill_btn(s_set, "", C_CARD, C_TEXT, 170, 52);
+    lv_obj_set_pos(s_set_snd, 22, 348);
+    lv_obj_add_event_cb(s_set_snd, set_snd_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *vm = ui_pill_btn(s_set, "Vol -", C_CARD, C_TEXT, 92, 52);
+    lv_obj_set_pos(vm, 200, 348);
+    lv_obj_add_event_cb(vm, set_vol_cb, LV_EVENT_CLICKED, (void *)(intptr_t)-10);
+    lv_obj_t *vp = ui_pill_btn(s_set, "Vol +", C_CARD, C_TEXT, 92, 52);
+    lv_obj_set_pos(vp, 296, 348);
+    lv_obj_add_event_cb(vp, set_vol_cb, LV_EVENT_CLICKED, (void *)(intptr_t)10);
     s_set_wake = ui_pill_btn(s_set, "", C_CARD, C_TEXT, 220, 56);
     lv_obj_set_pos(s_set_wake, 22, 410);
     lv_obj_add_event_cb(s_set_wake, set_wake_cb, LV_EVENT_CLICKED, NULL);
@@ -718,6 +747,8 @@ void cubot_start(void)
         memset(g_set.cb_alarm, 0, sizeof(g_set.cb_alarm));
         store_save();
     }
+    g_set.dnd = 0;                                       /* FishWatch's do-not-disturb has no switch here */
+    if (g_set.volume < 30) { g_set.volume = 60; sound_set_volume(g_set.volume); }
     C_ON = lv_color_to_u16(lv_color_hex(0xDDF3FF));
     C_OFF = 0;
     s_cmdq = xQueueCreate(8, 96);
