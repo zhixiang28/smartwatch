@@ -78,7 +78,16 @@ static void tick(lv_timer_t *t)
     if (!wdt_added) wdt_added = esp_task_wdt_add(NULL) == ESP_OK;
     else esp_task_wdt_reset();
     store_save_pending();
-    /* background jobs that run even with the screen off */
+    /* background jobs that run even with the screen off (the Cubot build runs only Cubot: no steps,
+     * health, reminders, FishWatch alarms / focus or weather; time sync stays for her clock) */
+    if (IS_CUBOT) {
+        ble_poll();
+        static int64_t c_ntp;
+        int64_t cus = esp_timer_get_time();
+        if (!c_ntp) c_ntp = cus;
+        if (cus - c_ntp > 6LL * 3600 * 1000000) { c_ntp = cus; net_time_sync(); }
+        return;
+    }
     uint32_t n = hw_steps();
     if (net_time_valid()) {
         time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);

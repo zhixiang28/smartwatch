@@ -67,6 +67,7 @@ static void show_async(void *arg)
 
 void notif_push(const char *app, const char *title, const char *text)
 {
+    if (IS_CUBOT) return;                               /* Cubot build: no phone notifications */
     if (!s_n) {
         notif_t *p = heap_caps_calloc(NMAX, sizeof(notif_t), MALLOC_CAP_SPIRAM);
         if (!p) return;

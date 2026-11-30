@@ -12,9 +12,14 @@
 #include "esp_wn_iface.h"
 #include "esp_wn_models.h"
 #include "model_path.h"
+#ifdef CUBOT_BUILD
+#include "esp_mn_iface.h"
+#include "esp_mn_models.h"
+#include "esp_mn_speech_commands.h"
+#endif
 #include "app.h"
 
-#define WAKE_ON() (IS_CUBOT ? !g_set.cb_nowake : g_set.wake_on)   /* Cubot: "Jarvis" is on unless switched off */
+#define WAKE_ON() (IS_CUBOT ? !g_set.cb_nowake : g_set.wake_on)   /* Cubot: "Hey Cubot" is on unless switched off */
 
 static const char *TAG = "wake";
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -26,8 +31,15 @@ static volatile bool s_heard;
  * is in internal RAM (app_main / the UI task), never on the PSRAM-stack wake task (0.9.3 crashed). */
 static srmodel_list_t *s_models;
 
+/* The speaker setup (sound_init, 8 s after boot) puts the shared I2S into the voice mode; anything
+ * that opened the mic before that left it in the wrong mode and the mic then read only zeros
+ * (Cubot 1.0.3: "mic level 0"). Nobody opens the mic until the speaker is up. */
+volatile bool g_sound_ready;
+static void wait_sound(void) { for (int i = 0; i < 200 && !g_sound_ready; i++) vTaskDelay(pdMS_TO_TICKS(100)); }
+
 void mic_claim(void)
 {
+    wait_sound();
     taskENTER_CRITICAL(&s_mux);
     s_users++;
     taskEXIT_CRITICAL(&s_mux);
@@ -55,11 +67,30 @@ static void fire_async(void *arg)
 
 static void wake_task(void *arg)
 {
+    wait_sound();
+#ifdef CUBOT_BUILD
+    /* "Hey Cubot": no trained wake-word model exists for it, so MultiNet (English commands written
+     * as text) listens for the phrase continuously */
+    char *name = s_models ? esp_srmodel_filter(s_models, ESP_MN_PREFIX, ESP_MN_ENGLISH) : NULL;
+    const esp_mn_iface_t *mn = name ? esp_mn_handle_from_name(name) : NULL;
+    model_iface_data_t *md = mn ? mn->create(name, 30000) : NULL;
+    if (!md) { ESP_LOGE(TAG, "multinet model not found"); s_task = NULL; vTaskDelete(NULL); return; }
+    esp_mn_commands_alloc(mn, md);
+    esp_mn_commands_clear();
+    esp_mn_commands_add(1, "hey cubot");
+    esp_mn_commands_add(1, "hi cubot");
+    esp_mn_commands_add(1, "hello cubot");
+    esp_mn_commands_add(1, "okay cubot");
+    esp_mn_error_t *merr = esp_mn_commands_update();
+    if (merr && merr->num) ESP_LOGW(TAG, "%d phrases not accepted", merr->num);
+    int chunk = mn->get_samp_chunksize(md);
+#else
     char *name = s_models ? esp_srmodel_filter(s_models, ESP_WN_PREFIX, NULL) : NULL;
     const esp_wn_iface_t *wn = name ? esp_wn_handle_from_name(name) : NULL;
     model_iface_data_t *md = wn ? wn->create(name, DET_MODE_90) : NULL;
     if (!md) { ESP_LOGE(TAG, "wakenet model not found"); s_task = NULL; vTaskDelete(NULL); return; }
     int chunk = wn->get_samp_chunksize(md);                 /* samples at 16 kHz */
+#endif
     ESP_LOGI(TAG, "%s ready, chunk %d", name, chunk);
     int16_t *frame = heap_caps_malloc(256 * 4 * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     int16_t *buf = heap_caps_malloc(chunk * 2, MALLOC_CAP_SPIRAM);
@@ -89,7 +120,19 @@ static void wake_task(void *arg)
                 phase += 0x18000;                            /* 24k -> 16k */
                 if (n == chunk) {
                     n = 0;
+#ifdef CUBOT_BUILD
+                    esp_mn_state_t ms = mn->detect(md, buf);
+                    bool hit = false;
+                    if (ms == ESP_MN_STATE_DETECTED) {
+                        esp_mn_results_t *res = mn->get_results(md);
+                        hit = res && res->num > 0 && res->command_id[0] == 1;
+                        if (res && res->num > 0) ESP_LOGI(TAG, "heard \"%s\" (%.2f)", res->string, res->prob[0]);
+                        mn->clean(md);
+                    } else if (ms == ESP_MN_STATE_TIMEOUT) mn->clean(md);
+                    if (hit) {
+#else
                     if (wn->detect(md, buf) == WAKENET_DETECTED) {
+#endif
                         ESP_LOGI(TAG, "wake word heard");
                         s_heard = true;
                         break;
@@ -119,6 +162,6 @@ void wake_apply(void)
         if (!s_models) { ESP_LOGE(TAG, "no model partition"); return; }
     }
     if (WAKE_ON() && !s_task)
-        xTaskCreateWithCaps(wake_task, "wake", 16384, NULL, 4, &s_task, MALLOC_CAP_SPIRAM);
+        xTaskCreateWithCaps(wake_task, "wake", 24576, NULL, 4, &s_task, MALLOC_CAP_SPIRAM);
     if (s_task) xTaskNotifyGive(s_task);
 }

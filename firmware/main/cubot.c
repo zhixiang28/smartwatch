@@ -1,6 +1,6 @@
 /* Cubot on the watch: the Cubot desk robot's face and behaviour, controlled by the same phone page
  * (github.com/zhixiang28/cubot) over the same Bluetooth service, plus an English voice assistant
- * ("Jarvis", or the PWR button) that can switch the smart light.
+ * ("Hey Cubot", or the PWR button) that can switch the smart light.
  *
  * The eye engine is a port of the page's face preview ("same eye engine as the robot"): a 128x64
  * logical screen, drawn here 3x (384x192) into an LVGL canvas.
@@ -309,7 +309,7 @@ static void hello(void)
     snprintf(t, sizeof(t), "Hi, I'm %s!", g_set.cb_name[0] ? g_set.cb_name : "Cubot");
     say(t, 2500);
     react(1, 2, 1600);
-    sound_play(SND_PR);
+    xz_say(t);                                           /* she says it out loud */
 }
 
 /* ---------------- AI ---------------- */
@@ -346,7 +346,7 @@ static void set_paint(void)
              net_wifi_connected() ? g_set.ssid : (net_wifi_count() ? "saved, off until needed" : "not set up"),
              hw_charging() ? "+" : "", b < 0 ? 0 : b, esp_app_get_description()->version);
     lv_label_set_text(s_set_info, t);
-    lv_label_set_text(lv_obj_get_child(s_set_wake, 0), g_set.cb_nowake ? "\"Jarvis\": off" : "\"Jarvis\": on");
+    lv_label_set_text(lv_obj_get_child(s_set_wake, 0), g_set.cb_nowake ? "\"Hey Cubot\": off" : "\"Hey Cubot\": on");
     lv_obj_set_style_bg_color(s_set_wake, lv_color_hex(g_set.cb_nowake ? C_CARD : 0x115E59), 0);
     lv_label_set_text(lv_obj_get_child(s_set_snd, 0), g_set.mute ? "Sound: off" : "Sound: on");
     lv_obj_set_style_bg_color(s_set_snd, lv_color_hex(g_set.mute ? C_CARD : 0x115E59), 0);
@@ -618,7 +618,7 @@ static void paint_labels(int64_t now)
         snprintf(hint, sizeof(hint), "PWR: stop");
     } else if (s_say_until > now) snprintf(sub, sizeof(sub), "%s", s_say);
     else if (s_st == ST_ALARM) snprintf(hint, sizeof(hint), "Tap to stop · shake to snooze");
-    else if (s_st == ST_ACTIVE && now - s_last_touch < 8000) snprintf(hint, sizeof(hint), g_set.cb_nowake ? "PWR: talk" : "Say \"Jarvis\" or press PWR");
+    else if (s_st == ST_ACTIVE && now - s_last_touch < 8000) snprintf(hint, sizeof(hint), g_set.cb_nowake ? "PWR: talk" : "Say \"Hey Cubot\" or press PWR");
     lv_label_set_text(s_sub, sub);
     lv_label_set_text(s_hint, hint);
     /* mic level while she listens: the bar turns teal when she hears you */

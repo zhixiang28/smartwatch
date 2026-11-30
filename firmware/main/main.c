@@ -21,6 +21,7 @@ static void stable_task(void *arg)
         sound_init();                    /* started late so a codec problem can't stop the boot */
         ESP_LOGI(TAG, "sound started");
     }
+    g_sound_ready = true;                /* the mic may be opened from now on (see wake.c) */
     vTaskDelete(NULL);
 }
 

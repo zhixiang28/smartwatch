@@ -495,7 +495,7 @@ static void ctl_task(void *arg)
             if (s_auto && s_greet) {
                 /* woken by "你好小智": tell the server, it answers with a greeting, then we listen */
                 s_greet = false;
-                send_json(IS_CUBOT ? "{\"session_id\":\"%s\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"Jarvis\"%s}"
+                send_json(IS_CUBOT ? "{\"session_id\":\"%s\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"Hey Cubot\"%s}"
                                    : "{\"session_id\":\"%s\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"你好小智\"%s}", NULL);
                 s_st = XZ_THINK;
                 s_listen_since = now_ms();
@@ -776,6 +776,36 @@ static bool has_cjk(const char *t)
 {
     for (const unsigned char *p = (const unsigned char *)t; *p; p++) if (*p >= 0xE4 && *p <= 0xE9) return true;
     return false;
+}
+
+/* Speak a short English line (Cubot's "Hi, I'm Cubot!"): Google TTS MP3, decoded here.
+ * Needs WiFi; skipped while an AI session is talking. */
+static char s_say_text[160];
+static TaskHandle_t s_say_task;
+static void say_task(void *arg)
+{
+    char *q = heap_caps_malloc(600, MALLOC_CAP_SPIRAM), *url = heap_caps_malloc(760, MALLOC_CAP_SPIRAM);
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (!q || !url || s_want) continue;
+        urlenc(s_say_text, q, 600);
+        snprintf(url, 760, "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q=%s", q);
+        net_wifi_use(true);
+        if (net_wait_connected(15000)) {
+            uint8_t *buf = heap_caps_malloc(96 * 1024, MALLOC_CAP_SPIRAM);
+            int n = buf ? http_get(url, buf, 96 * 1024) : -1;
+            if (n > 0 && !s_want) { s_play = true; play_mp3(buf, n); s_play = false; }
+            else ESP_LOGW(TAG, "say failed (%d)", n);
+            free(buf);
+        }
+        net_wifi_use(false);
+    }
+}
+void xz_say(const char *text)
+{
+    snprintf(s_say_text, sizeof(s_say_text), "%s", text);
+    if (!s_say_task && xTaskCreateWithCaps(say_task, "say", 10240, NULL, 4, &s_say_task, MALLOC_CAP_SPIRAM) != pdPASS) { s_say_task = NULL; return; }
+    xTaskNotifyGive(s_say_task);
 }
 
 static void xl_task(void *arg)

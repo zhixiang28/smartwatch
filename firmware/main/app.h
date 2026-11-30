@@ -245,6 +245,7 @@ const char *xz_code(void);         /* pending activation code, "" if none */
 void xz_save_if_needed(void);      /* NVS writes deferred from PSRAM-stack tasks */
 bool radio_playing(void);
 void radio_mini_open(void);
+extern volatile bool g_sound_ready;
 void mic_claim(void);                 /* recording: the wake-word listener lets go of the mic */
 void mic_release(void);
 void wake_apply(void);                /* start / stop the "你好小智" listener after g_set.wake_on changed */
@@ -253,6 +254,7 @@ void xz_from_wake(void);              /* the next 小智 session was started by 
 /* AI session without the 小智 screen (Cubot build) */
 void xz_session_start(bool from_wake);
 void xz_session_end(void);
+void xz_say(const char *text);         /* speak a short English line */
 bool xz_session_active(void);
 bool xz_paused(void);
 int xz_mic_level(void);               /* hands-free mic loudness, -1 when not listening */
