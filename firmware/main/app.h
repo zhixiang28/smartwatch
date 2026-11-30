@@ -255,6 +255,9 @@ void xz_session_start(bool from_wake);
 void xz_session_end(void);
 bool xz_session_active(void);
 bool xz_paused(void);
+int xz_mic_level(void);               /* hands-free mic loudness, -1 when not listening */
+int xz_mic_floor(void);
+bool xz_hearing(void);
 void xz_texts(char *user, int ulen, char *bot, int blen);
 const char *xz_error(void);
 void hw_accel(float *x, float *y, float *z);

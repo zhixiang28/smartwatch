@@ -78,7 +78,7 @@ static void wake_task(void *arg)
         int n = 0;
         uint32_t phase = 0;
         int16_t prev = 0;
-        wn->clean(md);
+        /* no wn->clean() here: with the Jarvis model it crashes right after create (Cubot 1.0.1) */
         while (WAKE_ON() && s_users == 0) {
             if (esp_codec_dev_read(mic, frame, 256 * 4 * 2) != ESP_CODEC_DEV_OK) break;
             for (;;) {

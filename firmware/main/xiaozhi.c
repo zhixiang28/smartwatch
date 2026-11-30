@@ -57,6 +57,7 @@ static volatile bool s_by_wake, s_greet;      /* this session was started by "�
 static bool s_held;                           /* the 小智 screen holds the mic (wake listener off) */
 static volatile bool s_vad_begin;             /* hands-free: speech started, "listen start" still to send */
 static volatile bool s_vad_speaking;          /* hands-free: the user is talking right now */
+static volatile int s_mic_lvl, s_mic_floor;   /* hands-free: loudness now / of the background */
 static volatile bool s_auto;                  /* 小智: hands-free (server detects the end of a sentence) */
 static volatile bool s_paused;                /* hands-free paused by a tap (or after 2 min of silence) */
 static volatile bool s_relisten;              /* 小智 finished talking: listen again once the speaker is quiet */
@@ -581,7 +582,7 @@ static void mic_task(void *arg)
         s_mic_busy = true;
         enum { PRE = 8 };
         pkt_t *pre[PRE] = {0};
-        int pre_head = 0, pre_n = 0, nf = 0, loud_n = 0, quiet_n = 0, talk_n = 0;
+        int pre_head = 0, pre_n = 0, nf = 0, loud_n = 0, quiet_n = 0, talk_n = 0, lvl_log = 0;
         s_vad_speaking = false;
         int n16 = 0;
         uint32_t phase = 0;                                  /* 24k -> 16k: step 1.5 in 16.16 */
@@ -605,10 +606,12 @@ static void mic_task(void *arg)
                         int32_t sum = 0;
                         for (int i = 0; i < 960; i++) sum += abs(pcm16[i]);
                         int lvl = sum / 960;
-                        if (!nf) nf = lvl ? lvl : 1;
+                        if (!nf) nf = lvl > 0 && lvl < 40 ? lvl : 40;   /* start low: you may already be talking */
                         if (!s_vad_speaking) nf += (lvl - nf) / (lvl < nf ? 4 : 40);   /* noise floor follows the quiet */
-                        if (nf < 20) nf = 20;
-                        bool loud = lvl > nf * 3 && lvl > 250;
+                        if (nf < 12) nf = 12;
+                        bool loud = lvl > nf * 5 / 2 && lvl > 50;   /* this mic is quiet: the floor ratio does the work */
+                        s_mic_lvl = lvl; s_mic_floor = nf;
+                        if (++lvl_log >= 16 && !s_vad_speaking) { lvl_log = 0; ESP_LOGI(TAG, "mic level %d (floor %d, needs %d)", lvl, nf, nf * 5 / 2 > 50 ? nf * 5 / 2 : 50); }
                         if (!s_vad_speaking) {
                             loud_n = loud ? loud_n + 1 : 0;
                             if (loud_n >= 2) {
@@ -630,6 +633,7 @@ static void mic_task(void *arg)
                             }
                         } else {
                             quiet_n = loud || lvl > nf * 2 ? 0 : quiet_n + 1;
+                            s_mic_lvl = lvl;
                             if (quiet_n >= 13 || ++talk_n > 250) {     /* ~0.8 s pause, or 15 s of talking */
                                 s_vad_speaking = false; loud_n = 0;
                                 s_stop_pending = true;
@@ -935,6 +939,9 @@ void xz_session_start(bool from_wake)
 void xz_session_end(void) { xz_shut(); xz_save_if_needed(); }
 bool xz_session_active(void) { return s_want; }
 bool xz_paused(void) { return s_paused; }
+int xz_mic_level(void) { return s_mic_on && s_auto ? s_mic_lvl : -1; }
+int xz_mic_floor(void) { return s_mic_floor; }
+bool xz_hearing(void) { return s_vad_speaking; }
 const char *xz_error(void) { return s_err; }
 void xz_texts(char *user, int ulen, char *bot, int blen)
 {
@@ -1064,6 +1071,11 @@ static void ui_paint(lv_timer_t *t)
         if (s_n_tx || s_n_rx || s_last[0] || s_close_why[0])
             snprintf(d, sizeof(d), "送出 %d%s · 收到 %d · %s%s%s", s_n_tx, s_n_fail ? "（有失败）" : "", s_n_rx, s_last,
                      s_close_why[0] ? " · " : "", s_close_why);
+        if (s_auto && s_mic_on) {                          /* hands-free: show what the mic hears */
+            int l = strlen(d);
+            snprintf(d + l, sizeof(d) - l, "%s麦克风 %d / 要 %d%s", l ? "\n" : "", s_mic_lvl,
+                     s_mic_floor * 5 / 2 > 50 ? s_mic_floor * 5 / 2 : 50, s_vad_speaking ? " · 在听你说" : "");
+        }
         else d[0] = 0;
         lv_label_set_text(s_ui_dbg, d);
     }

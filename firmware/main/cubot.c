@@ -56,7 +56,7 @@ static int s_status_tick;
 #define SC 3
 #define PW (LW * SC)
 #define PH (LH * SC)
-static lv_obj_t *s_scr, *s_canvas, *s_top, *s_big, *s_sub, *s_hint, *s_set;
+static lv_obj_t *s_scr, *s_canvas, *s_top, *s_big, *s_sub, *s_hint, *s_set, *s_meter;
 static lv_timer_t *s_tm;
 static uint16_t *s_fb;
 static uint16_t C_ON, C_OFF;
@@ -592,6 +592,16 @@ static void paint_labels(int64_t now)
     else if (s_st == ST_ACTIVE && now - s_last_touch < 8000) snprintf(hint, sizeof(hint), g_set.cb_nowake ? "PWR: talk" : "Say \"Jarvis\" or press PWR");
     lv_label_set_text(s_sub, sub);
     lv_label_set_text(s_hint, hint);
+    /* mic level while she listens: the bar turns teal when she hears you */
+    int lvl = s_ai ? xz_mic_level() : -1;
+    if (lvl >= 0 && xz_state() == 6) {
+        int need = xz_mic_floor() * 5 / 2;
+        if (need < 50) need = 50;
+        int v = lvl * 50 / need;                         /* the threshold sits at the middle */
+        lv_bar_set_value(s_meter, v > 100 ? 100 : v, LV_ANIM_OFF);
+        lv_obj_set_style_bg_color(s_meter, lv_color_hex(xz_hearing() ? 0x46D6C6 : 0x8D9AB2), LV_PART_INDICATOR);
+        lv_obj_remove_flag(s_meter, LV_OBJ_FLAG_HIDDEN);
+    } else lv_obj_add_flag(s_meter, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void tick(lv_timer_t *tm)
@@ -737,6 +747,12 @@ void cubot_start(void)
     lv_obj_set_height(s_sub, 92);
     lv_obj_set_style_text_align(s_sub, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(s_sub, LV_ALIGN_TOP_MID, 0, 318);
+    s_meter = lv_bar_create(s_scr);
+    lv_obj_set_size(s_meter, 240, 10);
+    lv_obj_align(s_meter, LV_ALIGN_TOP_MID, 0, 306);
+    lv_bar_set_range(s_meter, 0, 100);
+    lv_obj_set_style_bg_color(s_meter, lv_color_hex(0x1F2D4B), LV_PART_MAIN);
+    lv_obj_add_flag(s_meter, LV_OBJ_FLAG_HIDDEN);
     s_hint = ui_label(s_scr, &font_cn16, 0x5A6B85, "");
     lv_obj_align(s_hint, LV_ALIGN_BOTTOM_MID, 0, -30);
     lv_screen_load(s_scr);

@@ -303,6 +303,7 @@ static lv_obj_t *overlay(lv_obj_t *parent, uint32_t col)
 
 void tank_refresh_face(void)
 {
+    if (!s_scr) return;                                  /* Cubot build: there is no fish tank */
     bool minimal = g_set.face == 1 || g_set.power_save;
     lv_obj_set_style_bg_image_src(s_scr, minimal ? NULL : &img_tank_bg, 0);
     for (int i = 0; i < NPEL; i++) if (minimal) lv_obj_add_flag(s_pel[i].obj, LV_OBJ_FLAG_HIDDEN);
@@ -438,7 +439,7 @@ void tank_attention(const char *msg)
 {
     power_wake();
     ui_go_home();
-    for (int n = 0; n < NFISH; n++) {
+    for (int n = 0; s_scr && n < NFISH; n++) {
         s_fish[n].tx = 120 + n * 85;
         s_fish[n].ty = 250 + (n % 2) * 30;
     }

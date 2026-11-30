@@ -124,6 +124,7 @@ void ui_go_home(void)
 
 void ui_go_apps(void)
 {
+    if (IS_CUBOT) { cubot_home(); return; }
     if (lv_screen_active() == s_apps) return;
     lv_screen_load_anim(s_apps, LV_SCREEN_LOAD_ANIM_FADE_IN, 160, 0, false);
     retire(&s_app);
@@ -132,6 +133,7 @@ void ui_go_apps(void)
 
 void ui_back(void)
 {
+    if (IS_CUBOT) { retire(&s_app); cubot_home(); return; }
     lv_obj_t *a = lv_screen_active();
     if (a == s_app) ui_go_apps();
     else ui_go_home();
@@ -228,6 +230,7 @@ void ui_open_control(void) { open_ctrl(); }
 
 void ui_close_control(void)
 {
+    if (IS_CUBOT) { retire(&s_ctrl); cubot_home(); return; }
     lv_screen_load_anim(s_tank, LV_SCREEN_LOAD_ANIM_MOVE_TOP, 240, 0, false);
     retire(&s_ctrl);
     tank_on_show();
@@ -298,8 +301,16 @@ void ui_init(void)
     lv_display_t *d = lv_display_get_default();
     lv_theme_t *th = lv_theme_default_init(d, lv_color_hex(C_TEAL), lv_color_hex(C_ORANGE), true, &font_cn16);
     lv_display_set_theme(d, th);
-    s_tank = tank_create();
     power_init();
+    if (IS_CUBOT) {                                      /* Cubot: no fish tank, no app list behind her face */
+        lv_obj_t *blank = lv_obj_create(NULL);
+        lv_obj_set_style_bg_color(blank, lv_color_black(), 0);
+        s_tank = s_apps = blank;
+        lv_screen_load(blank);
+        activity_create();
+        return;
+    }
+    s_tank = tank_create();
     s_apps = apps_create();
     lv_screen_load(s_tank);
     tank_on_show();
