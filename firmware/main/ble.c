@@ -502,7 +502,7 @@ static void advertise(void)
         r.uuids128_is_complete = 0;
         ble_gap_adv_rsp_set_fields(&r);
         struct ble_gap_adv_params p = { .conn_mode = BLE_GAP_CONN_MODE_UND, .disc_mode = BLE_GAP_DISC_MODE_GEN,
-                                        .itvl_min = 160, .itvl_max = 320 };
+                                        .itvl_min = 1280, .itvl_max = 1600 };   /* ~1 s: findable, cheap on battery */
         ble_gap_adv_start(s_addr_type, NULL, BLE_HS_FOREVER, &p, gap_cb, NULL);
         return;
     }

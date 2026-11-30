@@ -19,7 +19,9 @@
 #endif
 #include "app.h"
 
-#define WAKE_ON() (IS_CUBOT ? !g_set.cb_nowake : g_set.wake_on)   /* Cubot: "Hey Cubot" is on unless switched off */
+/* Cubot: cb_nowake 0 = listen while the screen is on (default, saves battery), 1 = off, 2 = always */
+#define WAKE_ON() (IS_CUBOT ? g_set.cb_nowake != 1 : g_set.wake_on)
+#define LISTEN_NOW() (!IS_CUBOT || g_set.cb_nowake == 2 || !power_is_off())
 
 static const char *TAG = "wake";
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -98,7 +100,7 @@ static void wake_task(void *arg)
     esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "wake", &pm);
     if (!frame || !buf) { ESP_LOGE(TAG, "no memory"); s_task = NULL; vTaskDelete(NULL); return; }
     for (;;) {
-        if (!WAKE_ON() || s_users > 0 || s_heard) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)); continue; }
+        if (!WAKE_ON() || !LISTEN_NOW() || s_users > 0 || s_heard) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)); continue; }
         esp_codec_dev_handle_t mic = bsp_audio_codec_microphone_init();
         /* the speaker shares the I2S clock: 24 kHz like everything else, resampled to 16 kHz here */
         esp_codec_dev_sample_info_t fs = { .sample_rate = 24000, .channel = 4, .bits_per_sample = 16, .channel_mask = 0x0F };
@@ -110,7 +112,7 @@ static void wake_task(void *arg)
         uint32_t phase = 0;
         int16_t prev = 0;
         /* no wn->clean() here: with the Jarvis model it crashes right after create (Cubot 1.0.1) */
-        while (WAKE_ON() && s_users == 0) {
+        while (WAKE_ON() && LISTEN_NOW() && s_users == 0) {
             if (esp_codec_dev_read(mic, frame, 256 * 4 * 2) != ESP_CODEC_DEV_OK) break;
             for (;;) {
                 uint32_t idx = phase >> 16;

@@ -361,8 +361,9 @@ static void set_paint(void)
              net_wifi_connected() ? g_set.ssid : (net_wifi_count() ? "saved, off until needed" : "not set up"),
              hw_charging() ? "+" : "", b < 0 ? 0 : b, esp_app_get_description()->version);
     lv_label_set_text(s_set_info, t);
-    lv_label_set_text(lv_obj_get_child(s_set_wake, 0), g_set.cb_nowake ? "\"Hey Cubot\": off" : "\"Hey Cubot\": on");
-    lv_obj_set_style_bg_color(s_set_wake, lv_color_hex(g_set.cb_nowake ? C_CARD : 0x115E59), 0);
+    static const char *WK[] = {"Hey Cubot: screen on", "Hey Cubot: off", "Hey Cubot: always"};
+    lv_label_set_text(lv_obj_get_child(s_set_wake, 0), WK[g_set.cb_nowake < 3 ? g_set.cb_nowake : 0]);
+    lv_obj_set_style_bg_color(s_set_wake, lv_color_hex(g_set.cb_nowake == 1 ? C_CARD : 0x115E59), 0);
     static const char *LN[] = {"Language: Auto (same as you)", "Language: English", "Language: 中文"};
     lv_label_set_text(lv_obj_get_child(s_set_lang, 0), LN[g_set.cb_lang < 3 ? g_set.cb_lang : 0]);
     lv_label_set_text(lv_obj_get_child(s_set_snd, 0), g_set.mute ? "Sound: off" : "Sound: on");
@@ -395,7 +396,8 @@ static void set_vol_cb(lv_event_t *e)
 }
 static void set_wake_cb(lv_event_t *e)
 {
-    g_set.cb_nowake = !g_set.cb_nowake;
+    g_set.cb_nowake = (g_set.cb_nowake + 1) % 3;        /* screen on -> off -> always */
+    if (g_set.cb_nowake == 2) ui_toast("Always listening uses much more battery");
     store_save();
     wake_apply();
     set_paint();
@@ -693,7 +695,7 @@ static void paint_labels(int64_t now)
         snprintf(hint, sizeof(hint), "PWR: stop");
     } else if (s_say_until > now) snprintf(sub, sizeof(sub), "%s", s_say);
     else if (s_st == ST_ALARM) snprintf(hint, sizeof(hint), "Tap to stop · shake to snooze");
-    else if (s_st == ST_ACTIVE && now - s_last_touch < 8000) snprintf(hint, sizeof(hint), g_set.cb_nowake ? "PWR: talk" : "Say \"Hey Cubot\" or press PWR");
+    else if (s_st == ST_ACTIVE && now - s_last_touch < 8000) snprintf(hint, sizeof(hint), g_set.cb_nowake == 1 ? "PWR: talk" : "Say \"Hey Cubot\" or press PWR");
     lv_label_set_text(s_sub, sub);
     lv_label_set_text(s_hint, hint);
     /* mic level while she listens: the bar turns teal when she hears you */
@@ -771,23 +773,38 @@ static void tick(lv_timer_t *tm)
 
     /* sleep: nap after a while, then the screen goes dark */
     if (s_st == ST_ACTIVE && !s_ai && g_set.cb_sleep && now - s_last_touch > (int64_t)g_set.cb_sleep * 1000) go_sleep();
-    if (s_st == ST_SLEEPING && !off && now - s_sleep_since > 60000 && !g_set.cb_clock) power_sleep();
-    if (s_st == ST_SLEEPING && !off && now - s_sleep_since > 10 * 60000) power_sleep();
+    if (s_st == ST_SLEEPING && !off && now - s_sleep_since > 15000 && !g_set.cb_clock) power_sleep();
+    if (s_st == ST_SLEEPING && !off && now - s_sleep_since > 60000) power_sleep();
+    /* idle for a while: dim (any touch, wrist raise or event brings full brightness back) */
+    static bool dimmed;
+    bool want_dim = s_st == ST_ACTIVE && !s_ai && !s_finger && now - s_last_touch > 10000;
+    if (want_dim != dimmed && !off && s_st != ST_SLEEPING) {
+        dimmed = want_dim;
+        int b = power_brightness();
+        bsp_display_brightness_set(dimmed ? (b > 30 ? 30 : b) : b);
+    }
+    if (s_st == ST_SLEEPING) dimmed = false;
 
     /* draw (slower while sleeping, nothing while dark) */
     static int frame;
     frame++;
-    if (!off && s_fb && (s_st != ST_SLEEPING || frame % 5 == 0)) {
+    bool busy = s_st == ST_REACTING || s_st == ST_PETTING || s_st == ST_WAKING || s_st == ST_ALARM || s_finger || s_ai || s_mv;
+    int every = s_st == ST_SLEEPING ? 5 : busy ? 1 : 2;  /* 25 / 12 / 5 frames a second */
+    if (!off && s_fb && frame % every == 0) {
         memset(s_fb, 0, PW * PH * 2);
         if (s_st != ST_OFF) draw_eyes(now);
-        lv_obj_invalidate(s_canvas);
+        uint32_t h = 2166136261u;                        /* only send the frame to the screen if it changed */
+        const uint32_t *w = (const uint32_t *)s_fb;
+        for (int i = 0; i < PW * PH / 2; i += 7) h = (h ^ w[i]) * 16777619u;
+        static uint32_t last_h;
+        if (h != last_h) { last_h = h; lv_obj_invalidate(s_canvas); }
         if (frame % 5 == 0) paint_labels(now);
         if (s_set && frame % 25 == 0) set_paint();
     }
     xz_save_if_needed();
 
     /* phone page: status twice a second while connected (it animates the preview from it) */
-    if (++s_status_tick >= 12 || s_status_tick == 1) { if (s_status_tick >= 12) s_status_tick = 0; ble_cubot_changed(0); }
+    if (++s_status_tick >= 25 || s_status_tick == 1) { if (s_status_tick >= 25) s_status_tick = 0; ble_cubot_changed(0); }
 }
 
 bool cubot_button(int button)
@@ -823,6 +840,8 @@ void cubot_start(void)
         store_save();
     }
     g_set.dnd = 0;                                       /* FishWatch's do-not-disturb has no switch here */
+    if (g_set.wifi_keep) { g_set.wifi_keep = 0; net_wifi_keep(false); store_save(); }   /* WiFi only when needed */
+    g_set.aod = 1;                                       /* raise the wrist to wake her (and talk) */
     if (g_set.volume < 30) { g_set.volume = 60; sound_set_volume(g_set.volume); }
     C_ON = lv_color_to_u16(lv_color_hex(0xDDF3FF));
     C_OFF = 0;
