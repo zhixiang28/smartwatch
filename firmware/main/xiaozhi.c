@@ -585,14 +585,12 @@ static void mic_task(void *arg)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         if (!s_mic_on || !enc || !frame || !pcm16 || !opus) continue;
         mic_claim();
-        esp_codec_dev_handle_t mic = bsp_audio_codec_microphone_init();
-        esp_codec_dev_sample_info_t fs = { .sample_rate = 24000, .channel = 4, .bits_per_sample = 16, .channel_mask = 0x0F };
-        if (!mic || esp_codec_dev_open(mic, &fs) != ESP_CODEC_DEV_OK) { ESP_LOGW(TAG, "mic open failed"); mic_release(); continue; }
-        esp_codec_dev_set_in_gain(mic, 30.0f);
+        esp_codec_dev_handle_t mic = mic_get();             /* shared stream, stays open */
+        if (!mic) { ESP_LOGW(TAG, "mic open failed"); mic_release(); continue; }
         s_mic_busy = true;
         enum { PRE = 8 };
         pkt_t *pre[PRE] = {0};
-        int pre_head = 0, pre_n = 0, nf = 0, loud_n = 0, quiet_n = 0, talk_n = 0, lvl_log = 0;
+        int pre_head = 0, pre_n = 0, nf = 0, loud_n = 0, quiet_n = 0, talk_n = 0, lvl_log = 0, zero_n = 0;
         s_vad_speaking = false;
         int n16 = 0;
         uint32_t phase = 0;                                  /* 24k -> 16k: step 1.5 in 16.16 */
@@ -621,6 +619,7 @@ static void mic_task(void *arg)
                         if (nf < 12) nf = 12;
                         bool loud = lvl > nf * 5 / 2 && lvl > 50;   /* this mic is quiet: the floor ratio does the work */
                         s_mic_lvl = lvl; s_mic_floor = nf;
+                        if (lvl == 0) { if (++zero_n == 50) ESP_LOGW(TAG, "microphone gives only silence (all zeros)"); } else zero_n = 0;
                         if (++lvl_log >= 16 && !s_vad_speaking) { lvl_log = 0; ESP_LOGI(TAG, "mic level %d (floor %d, needs %d)", lvl, nf, nf * 5 / 2 > 50 ? nf * 5 / 2 : 50); }
                         if (!s_vad_speaking) {
                             loud_n = loud ? loud_n + 1 : 0;
@@ -664,7 +663,6 @@ static void mic_task(void *arg)
             phase -= 256u << 16;
             prev = frame[255 * 4];
         }
-        esp_codec_dev_close(mic);
         for (int i = 0; i < PRE; i++) free(pre[i]);
         s_vad_speaking = false;
         mic_release();

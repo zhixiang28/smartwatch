@@ -4,6 +4,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_pm.h"
 #include "esp_heap_caps.h"
@@ -19,9 +20,10 @@
 #endif
 #include "app.h"
 
-/* Cubot: cb_nowake 0 = listen while the screen is on (default, saves battery), 1 = off, 2 = always */
+/* Cubot: cb_nowake 0 = always listen (default: with the screen off she must still hear "Hey Cubot"),
+ * 1 = off, 2 = only while the screen is on (saves battery) */
 #define WAKE_ON() (IS_CUBOT ? g_set.cb_nowake != 1 : g_set.wake_on)
-#define LISTEN_NOW() (!IS_CUBOT || g_set.cb_nowake == 2 || !power_is_off())
+#define LISTEN_NOW() (!IS_CUBOT || g_set.cb_nowake != 2 || !power_is_off())
 
 static const char *TAG = "wake";
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -38,6 +40,34 @@ static srmodel_list_t *s_models;
  * (Cubot 1.0.3: "mic level 0"). Nobody opens the mic until the speaker is up. */
 volatile bool g_sound_ready;
 static void wait_sound(void) { for (int i = 0; i < 200 && !g_sound_ready; i++) vTaskDelay(pdMS_TO_TICKS(100)); }
+
+/* One microphone stream, opened once and never closed: closing and reopening it on every hand-over
+ * (wake word -> 小智 -> wake word) left it reading silence on this board ("Listening…" forever). */
+static esp_codec_dev_handle_t s_mic_h;
+static SemaphoreHandle_t s_mic_mx;
+esp_codec_dev_handle_t mic_get(void)
+{
+    wait_sound();
+    if (s_mic_h) return s_mic_h;
+    static portMUX_TYPE mx = portMUX_INITIALIZER_UNLOCKED;
+    taskENTER_CRITICAL(&mx);
+    if (!s_mic_mx) s_mic_mx = xSemaphoreCreateMutex();
+    taskEXIT_CRITICAL(&mx);
+    if (!s_mic_mx) return NULL;
+    xSemaphoreTake(s_mic_mx, portMAX_DELAY);
+    if (!s_mic_h) {
+        esp_codec_dev_handle_t m = bsp_audio_codec_microphone_init();
+        /* the speaker shares the I2S clock: 24 kHz, 4-channel TDM, mic 1 is channel 0 */
+        esp_codec_dev_sample_info_t fs = { .sample_rate = 24000, .channel = 4, .bits_per_sample = 16, .channel_mask = 0x0F };
+        if (m && esp_codec_dev_open(m, &fs) == ESP_CODEC_DEV_OK) {
+            esp_codec_dev_set_in_gain(m, 30.0f);
+            s_mic_h = m;
+            ESP_LOGI(TAG, "microphone open (shared)");
+        } else ESP_LOGW(TAG, "microphone open failed");
+    }
+    xSemaphoreGive(s_mic_mx);
+    return s_mic_h;
+}
 
 void mic_claim(void)
 {
@@ -101,11 +131,8 @@ static void wake_task(void *arg)
     if (!frame || !buf) { ESP_LOGE(TAG, "no memory"); s_task = NULL; vTaskDelete(NULL); return; }
     for (;;) {
         if (!WAKE_ON() || !LISTEN_NOW() || s_users > 0 || s_heard) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)); continue; }
-        esp_codec_dev_handle_t mic = bsp_audio_codec_microphone_init();
-        /* the speaker shares the I2S clock: 24 kHz like everything else, resampled to 16 kHz here */
-        esp_codec_dev_sample_info_t fs = { .sample_rate = 24000, .channel = 4, .bits_per_sample = 16, .channel_mask = 0x0F };
-        if (!mic || esp_codec_dev_open(mic, &fs) != ESP_CODEC_DEV_OK) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(3000)); continue; }
-        esp_codec_dev_set_in_gain(mic, 30.0f);
+        esp_codec_dev_handle_t mic = mic_get();             /* 24 kHz, resampled to 16 kHz here */
+        if (!mic) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(3000)); continue; }
         s_open = true;
         if (pm) esp_pm_lock_acquire(pm);
         int n = 0;
@@ -145,7 +172,7 @@ static void wake_task(void *arg)
             prev = frame[255 * 4];
             if (s_heard) break;
         }
-        esp_codec_dev_close(mic);
+        /* the stream stays open (see mic_get) */
         if (pm) esp_pm_lock_release(pm);
         s_open = false;
         if (s_heard) {

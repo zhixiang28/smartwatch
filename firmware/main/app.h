@@ -247,6 +247,8 @@ void xz_save_if_needed(void);      /* NVS writes deferred from PSRAM-stack tasks
 bool radio_playing(void);
 void radio_mini_open(void);
 extern volatile bool g_sound_ready;
+#include "esp_codec_dev.h"
+esp_codec_dev_handle_t mic_get(void);   /* the one shared mic stream (opened once, never closed) */
 void mic_claim(void);                 /* recording: the wake-word listener lets go of the mic */
 void mic_release(void);
 void wake_apply(void);                /* start / stop the "你好小智" listener after g_set.wake_on changed */

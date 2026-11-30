@@ -361,7 +361,7 @@ static void set_paint(void)
              net_wifi_connected() ? g_set.ssid : (net_wifi_count() ? "saved, off until needed" : "not set up"),
              hw_charging() ? "+" : "", b < 0 ? 0 : b, esp_app_get_description()->version);
     lv_label_set_text(s_set_info, t);
-    static const char *WK[] = {"Hey Cubot: screen on", "Hey Cubot: off", "Hey Cubot: always"};
+    static const char *WK[] = {"Hey Cubot: always", "Hey Cubot: off", "Hey Cubot: screen on"};
     lv_label_set_text(lv_obj_get_child(s_set_wake, 0), WK[g_set.cb_nowake < 3 ? g_set.cb_nowake : 0]);
     lv_obj_set_style_bg_color(s_set_wake, lv_color_hex(g_set.cb_nowake == 1 ? C_CARD : 0x115E59), 0);
     lv_label_set_text(lv_obj_get_child(s_set_snd, 0), g_set.mute ? "Sound: off" : "Sound: on");
@@ -387,8 +387,8 @@ static void set_vol_cb(lv_event_t *e)
 }
 static void set_wake_cb(lv_event_t *e)
 {
-    g_set.cb_nowake = (g_set.cb_nowake + 1) % 3;        /* screen on -> off -> always */
-    if (g_set.cb_nowake == 2) ui_toast("Always listening uses much more battery");
+    g_set.cb_nowake = g_set.cb_nowake == 0 ? 2 : g_set.cb_nowake == 2 ? 1 : 0;   /* always -> screen on -> off */
+    if (g_set.cb_nowake == 2) ui_toast("Saves battery: raise your wrist first, then say Hey Cubot");
     store_save();
     wake_apply();
     set_paint();
