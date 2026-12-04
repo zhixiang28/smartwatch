@@ -1,0 +1,7 @@
+# Cubot build overlay (on top of sdkconfig.defaults):
+# "Hey Cubot" via MultiNet English (commands written as text), no WakeNet
+CONFIG_USE_WAKENET=n
+CONFIG_USE_MULTINET=y
+CONFIG_SR_MN_CN_NONE=y
+CONFIG_SR_MN_EN_MULTINET7_QUANT=y
+# CONFIG_SR_MN_EN_NONE is not set
